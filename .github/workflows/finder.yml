@@ -28,3 +28,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for w in research.yml finder.yml; do gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$w/enable"; done
+  dashboard:
+    needs: [find]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 research/alert.py "Email finder" "${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}"
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
