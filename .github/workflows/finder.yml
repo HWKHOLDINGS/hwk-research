@@ -1,0 +1,30 @@
+name: Email finder
+on:
+  schedule:
+    - cron: "40 7,11,15,19 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: finder
+  cancel-in-progress: false
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 research/finder.py
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+      - name: Keep schedules on (GitHub pauses them in public repos after 60 quiet days)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for w in research.yml finder.yml; do gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$w/enable"; done

@@ -1,0 +1,53 @@
+name: Research
+on:
+  schedule:  # UTC, timed to finish before the daily tasks that read the results
+    - cron: "17 4 * * *"
+    - cron: "17 11 * * *"
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+    inputs:
+      campaign:
+        description: "Only this campaign (blank = all active)"
+        required: false
+      minutes:
+        description: "Time cap in minutes (blank = 85)"
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: research
+  cancel-in-progress: false
+jobs:
+  prospects:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 research/prospect.py
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          CH_API_KEY: ${{ secrets.CH_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          PSI_API_KEY: ${{ secrets.PSI_API_KEY }}
+          CAMPAIGN: ${{ github.event.inputs.campaign }}
+          RUN_MINUTES: ${{ github.event.inputs.minutes }}
+          JOB_PART: a
+  charities:
+    if: github.event.schedule == '17 4 * * *' || github.event.inputs.campaign == 'charities'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 research/charities.py
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          JOB_PART: c

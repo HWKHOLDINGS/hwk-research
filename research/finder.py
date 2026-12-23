@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Published-email finder. Takes waiting requests from the private queue, reads each firm's home, contact,
+about, team and privacy pages and collects published emails (text, mailto, Cloudflare-protected).
+It never guesses an email.
+"""
+import html
+import json
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MAX_FIRMS = 200  # a run; the rest wait for the next one
+PATHS = ["", "/contact", "/contact-us", "/contact/", "/contact-us/", "/about", "/about-us", "/team",
+         "/meet-the-team", "/our-team", "/privacy-policy", "/privacy", "/terms"]
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+CF_ATTR = re.compile(r'data-cfemail="([0-9a-fA-F]+)"')
+CF_LINK = re.compile(r"/cdn-cgi/l/email-protection#([0-9a-fA-F]+)")
+MAILTO = re.compile(r'mailto:([^"\'?>\s]+)', re.I)
+CO_NUM = re.compile(r"(?:company|registered|reg\.?)\s*(?:no\.?|number|num)?[\s:#.]*((?:SC|NI|OC|SO|NC)?\d{6,8})", re.I)
+BAD = ("example.com", "sentry", "wixpress", "domain.com", "email.com", "yourname", ".png", ".jpg", ".webp", ".svg", ".gif")
+
+
+def cf_decode(hexstr):
+    try:
+        key = int(hexstr[:2], 16)
+        return "".join(chr(int(hexstr[i:i + 2], 16) ^ key) for i in range(2, len(hexstr), 2))
+    except ValueError:
+        return ""
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,*/*"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            if "html" not in (r.headers.get("Content-Type") or "html"):
+                return ""
+            return r.read(800_000).decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def root_domain(host):
+    host = (host or "").lower().split(":")[0]
+    host = host[4:] if host.startswith("www.") else host
+    parts = host.split(".")
+    if len(parts) >= 3 and parts[-2] in ("co", "org", "ac", "gov", "ltd", "plc", "me", "net"):
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def find(page):
+    found = set()
+    for h in CF_ATTR.findall(page) + CF_LINK.findall(page):
+        e = cf_decode(h)
+        if EMAIL_RE.fullmatch(e or ""):
+            found.add(("cloudflare", e.lower()))
+    for m in MAILTO.findall(page):
+        e = urllib.parse.unquote(html.unescape(m)).strip().lower()
+        if EMAIL_RE.fullmatch(e):
+            found.add(("mailto", e))
+    text = html.unescape(re.sub(r"<[^>]+>", " ", page))
+    for e in EMAIL_RE.findall(text):
+        found.add(("text", e.lower().rstrip(".")))
+    return {(k, e) for k, e in found if not any(b in e for b in BAD)}
+
+
+def research(firm):
+    site = (firm.get("website") or "").strip()
+    out = {"held_id": firm.get("held_id"), "firm": firm.get("firm"), "website": site, "emails": [], "company_number": None, "pages_ok": 0}
+    if not site:
+        return out
+    if not site.startswith("http"):
+        site = "https://" + site
+    base = urllib.parse.urlparse(site)
+    origin = f"{base.scheme}://{base.netloc}"
+    dom = root_domain(base.netloc)
+    seen = {}
+    for p in PATHS:
+        url = site if p == "" else origin + p
+        page = fetch(url)
+        if not page:
+            continue
+        out["pages_ok"] += 1
+        for how, e in find(page):
+            if e not in seen:
+                seen[e] = {"email": e, "url": url, "how": how, "own_domain": root_domain(e.split("@")[1]) == dom}
+        if not out["company_number"]:
+            m = CO_NUM.search(html.unescape(re.sub(r"<[^>]+>", " ", page)))
+            if m:
+                out["company_number"] = m.group(1).upper()
+        time.sleep(0.5)
+    # Own-domain addresses first; general inboxes before personal ones only when no named person exists.
+    out["emails"] = sorted(seen.values(), key=lambda x: (not x["own_domain"], x["how"] == "text"))[:6]
+    return out
+
+
+def main():
+    sys.path.insert(0, str(HERE))
+    import store
+    if not store.ready():
+        return 1
+    reqs = store.rows(store.REQS, ("pushed_at", "isEmpty", None))
+    hits = 0
+    for q in reqs[:MAX_FIRMS]:
+        r = research(q)
+        ok = any(e["own_domain"] for e in r["emails"])
+        hits += ok
+        store.insert(store.POOL, [{
+            "campaign": f"finder_{q.get('queue') or 'hwk'}", "run_on": time.strftime("%Y-%m-%d", time.gmtime()),
+            "firm_key": str(r["held_id"]), "company": r["firm"] or "", "status": "has_email" if ok else "no_email",
+            "data": json.dumps(r, separators=(",", ":"))[:9000], "imported_at": store.now()}])
+        store.update(store.REQS, [("id", "eq", q["id"])], {"pushed_at": store.now()})
+    print(f"{len(reqs)} requests waiting, {min(len(reqs), MAX_FIRMS)} checked, {hits} with an own-domain email")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

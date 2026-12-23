@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Prospect pre-checker. Runs free on GitHub Actions. Standard library only (settings and results: store.py).
+
+For each active campaign:
+ 1. Lists ACTIVE companies from the Companies House API (SIC codes, optional location), carrying on
+    from where the last run stopped and skipping firms already seen. "osm" campaigns use OpenStreetMap.
+ 2. Drops: not ltd/llp, under 12 months old, dormant, known virtual-office addresses.
+ 3. Reads active officers and recent filings (public buying signals).
+ 4. Finds the firm's own website (kept only if the page proves it belongs to that company), reads the
+    usual pages for published emails and checks the domain takes mail.
+It never guesses an email address.
+"""
+import base64
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import store  # noqa: E402
+from finder import fetch, find, root_domain, PATHS  # noqa: E402
+
+CH = "https://api.company-information.service.gov.uk"
+KEY = os.environ.get("CH_API_KEY", "").strip()
+TODAY = dt.date.today()
+VIRTUAL = ("160 city road", "128 city road", "kemp house", "20-22 wenlock road", "71-75 shelton street",
+           "27 old gloucester street", "85 great portland street", "86-90 paul street", "3rd floor 207 regent street",
+           "167-169 great portland street", "suite 1, 7 ensign house", "c/o ")
+SIGNAL_TYPES = {"AP01": "new director", "AP02": "new corporate director", "AD01": "registered office moved", "MR01": "new charge registered"}
+STOP = re.compile(r"\b(limited|ltd|llp|plc|uk|the|group|holdings|services|solutions|&|and)\b", re.I)
+_last = [0.0]
+
+
+def ch(path, params=None):
+    """Companies House GET, paced to stay well under 600 requests / 5 minutes."""
+    wait = 0.6 - (time.time() - _last[0])
+    if wait > 0:
+        time.sleep(wait)
+    _last[0] = time.time()
+    url = CH + path + ("?" + urllib.parse.urlencode(params, doseq=True) if params else "")
+    auth = base64.b64encode(f"{KEY}:".encode()).decode()
+    req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return {}
+            if e.code == 429:
+                time.sleep(60)
+                continue
+            if attempt == 2:
+                raise
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(3)
+    return {}
+
+
+def mx_ok(domain):
+    try:
+        with urllib.request.urlopen(f"https://dns.google/resolve?name={urllib.parse.quote(domain)}&type=MX", timeout=10) as r:
+            d = json.loads(r.read())
+        return any(a.get("type") == 15 for a in d.get("Answer", []))
+    except Exception:
+        return None
+
+
+def addr_text(a):
+    return ", ".join(str(a.get(k, "")) for k in ("care_of", "premises", "address_line_1", "address_line_2", "locality", "postal_code") if a.get(k))
+
+
+def is_virtual(a):
+    t = addr_text(a).lower()
+    return bool(a.get("care_of")) or any(v in t for v in VIRTUAL)
+
+
+def slug_candidates(name):
+    core = STOP.sub(" ", name.lower())
+    words = re.findall(r"[a-z0-9]+", core)
+    if not words:
+        return []
+    joined, hyph = "".join(words), "-".join(words)
+    first2 = "".join(words[:2])
+    # 23 Dec 2026: also try the name without trade words (e.g. "Smith Roofing Contractors" -> smithroofing, smith-roofing)
+    lean = [w for w in words if w not in ("contractors", "contracting", "company", "co", "services", "solutions")]
+    bases = [joined, hyph, first2, "".join(lean), "-".join(words[:2])]
+    out = []
+    for base in dict.fromkeys(bases):
+        if (5 if base != joined else 3) <= len(base) <= 40:
+            out += [f"{base}.co.uk", f"{base}.com", f"{base}.uk"]
+    return list(dict.fromkeys(out))[:12]
+
+
+GENERIC = set("""roofing roofers roofer roof paving pavers driveways driveway landscaping landscapes landscape gardens garden
+gardening gardeners building builders build construction contractors contracting services service london property properties
+maintenance solutions group home homes uk co company limited ltd llp media films film productions production pictures tv studio
+studios consulting consultancy consultants partners associates management recruitment it systems technology tech accountants
+accounting""".split())
+
+
+def core_words(name):
+    return re.findall(r"[a-z0-9]+", STOP.sub(" ", name.lower().replace("&", " and ")))
+
+
+def find_site(name, number, town=""):
+    """Website for a Companies House firm, kept only when it clearly belongs to that company (14 Dec 2026:
+    tightened after guessed sites turned out to be other businesses).
+    company_number_on_site = the company number is printed on the site (best);
+    name_on_site = the full trading name appears as a phrase AND it has a distinctive (non-trade) word AND the
+    site says Ltd/Limited/LLP. Anything weaker is not kept (status needs_website; Claude finds the site)."""
+    num = number.lstrip("0")
+    words = core_words(name)
+    phrase = " ".join(words)
+    distinctive = [w for w in words if w not in GENERIC and len(w) > 2]
+    for dom in slug_candidates(name):
+        for url in (f"https://www.{dom}", f"https://{dom}"):
+            page = fetch(url)
+            if not page:
+                continue
+            if number in page or (num and len(num) >= 6 and re.search(rf"\b0*{num}\b", page)):
+                return url, "company_number_on_site"
+            text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", page.lower()))
+            text = re.sub(r"[^a-z0-9 ]", " ", text.replace("&", " and "))
+            text = re.sub(r"\s+", " ", text)
+            if distinctive and phrase and f" {phrase} " in f" {text} " and re.search(r"\b(limited|ltd|llp)\b", text):
+                return url, "name_on_site"
+            break
+    url, how = osm_site(name, town)
+    if url:
+        return url, how
+    return search_site(name, number, town)
+
+
+_nom = [0.0]
+
+
+def osm_site(name, town=""):
+    """Free OpenStreetMap lookup (Nominatim, max 1 request a second) for a business website, near its town
+    (23 Dec 2026: was London only, wrong since research went UK-wide)."""
+    core = " ".join(re.findall(r"[a-z0-9]+", STOP.sub(" ", name.lower())))
+    if len(core) < 3:
+        return None, None
+    wait = 1.1 - (time.time() - _nom[0])
+    if wait > 0:
+        time.sleep(wait)
+    _nom[0] = time.time()
+    url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode(
+        {"q": core + (", " + town if town else ""), "format": "jsonv2", "extratags": 1, "limit": 3, "countrycodes": "gb"})
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "HWK-prospect/1.0 (info@hwkholdings.com)"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            hits = json.loads(r.read())
+    except Exception:
+        return None, None
+    words = core_words(name)
+    phrase = " ".join(words)
+    if not [w for w in words if w not in GENERIC and len(w) > 2]:
+        return None, None
+    for h in hits:
+        ex = h.get("extratags") or {}
+        site = ex.get("website") or ex.get("contact:website") or ex.get("url")
+        label = " ".join(core_words(h.get("name", "") or ""))
+        if site and label == phrase:
+            return (site if site.startswith("http") else "https://" + site), "osm_name_check_owner"
+    return None, None
+
+
+DIRECTORIES = ("checkatrade", "yell.", "trustatrader", "mybuilder", "ratedpeople", "facebook.", "linkedin.", "instagram.",
+               "companieshouse", "company-information.service.gov.uk", "endole", "opencorporates", "bark.com", "houzz",
+               "trustpilot", "google.", "yelp.", "thomsonlocal", "192.com", "cylex", "freeindex", "scoot.", "find-open",
+               "x.com", "twitter.", "tiktok.", "youtube.", "wikipedia", "gov.uk", "bing.", "duckduckgo")
+SEARCH_MAX = int(os.environ.get("SEARCH_RUN_MAX", "10"))  # free plan: about 1,000 a month
+_search_used = [0]
+_search_cap = [SEARCH_MAX]  # raised campaign by campaign so the first one cannot use them all
+
+
+def search_api(query):
+    """Free-tier web search APIs (keys are GitHub secrets; nothing runs without a key).
+    Tavily: 1,000 searches a month free; Exa: $10 credit a month free (no card on either). Exa first, then Tavily."""
+    if _search_used[0] >= min(SEARCH_MAX, _search_cap[0]):
+        return []
+    urls = []
+    exa, tav = os.environ.get("EXA_API_KEY"), os.environ.get("TAVILY_API_KEY")
+    try:
+        if exa:
+            req = urllib.request.Request("https://api.exa.ai/search", method="POST",
+                                         data=json.dumps({"query": query, "numResults": 5, "type": "keyword"}).encode(),
+                                         headers={"x-api-key": exa, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                urls = [x.get("url", "") for x in json.loads(r.read()).get("results", [])]
+            _search_used[0] += 1
+        elif tav:
+            req = urllib.request.Request("https://api.tavily.com/search", method="POST",
+                                         data=json.dumps({"query": query, "max_results": 5}).encode(),
+                                         headers={"Authorization": f"Bearer {tav}", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                urls = [x.get("url", "") for x in json.loads(r.read()).get("results", [])]
+            _search_used[0] += 1
+    except Exception as e:
+        _search_used[0] += 1
+        print(f"search failed: {type(e).__name__} {getattr(e, 'code', '')}")
+    return [u for u in urls if u and not any(d in u.lower() for d in DIRECTORIES)]
+
+
+def search_site(name, number, town=""):
+    """Last step: one web search for the firm's own site; kept only if the site shows the company number,
+    or the full name with Ltd/Limited/LLP (same ownership rule as the domain guesses)."""
+    words = core_words(name)
+    phrase = " ".join(words)
+    num = number.lstrip("0")
+    for u in search_api(f'"{name}" {town}'.strip()):
+        base = urllib.parse.urlparse(u)
+        home = f"{base.scheme}://{base.netloc}"
+        for url in dict.fromkeys([home, u]):
+            page = fetch(url)
+            if not page:
+                continue
+            if number in page or (num and len(num) >= 6 and re.search(rf"\b0*{num}\b", page)):
+                return home, "company_number_on_site"
+            text = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", re.sub(r"<[^>]+>", " ", page.lower()).replace("&", " and ")))
+            if phrase and f" {phrase} " in f" {text} " and re.search(r"\b(limited|ltd|llp)\b", text):
+                return home, "name_on_site"
+    return None, None
+
+
+def signals(number, accounts_type):
+    out = []
+    since = (TODAY - dt.timedelta(days=183)).isoformat()
+    fh = ch(f"/company/{number}/filing-history", {"items_per_page": 50})
+    for f in fh.get("items", []):
+        if f.get("date", "") < since:
+            continue
+        t = f.get("type", "")
+        if t in SIGNAL_TYPES:
+            out.append({"type": "filing", "code": t, "date": f.get("date"), "what": SIGNAL_TYPES[t],
+                        "url": f"https://find-and-update.company-information.service.gov.uk/company/{number}/filing-history"})
+        if t == "AA" and accounts_type in ("small", "full", "medium", "total-exemption-full"):
+            desc = f.get("description", "")
+            out.append({"type": "filing", "code": "AA", "date": f.get("date"), "what": f"accounts filed ({desc or accounts_type})",
+                        "url": f"https://find-and-update.company-information.service.gov.uk/company/{number}/filing-history"})
+    return out
+
+
+def run_campaign(c, state, seen):
+    name = c["name"]
+    st = state.setdefault(name, {"start_index": 0})
+    limit = int(c.get("max_per_day", 50))
+    cutoff = (TODAY - dt.timedelta(days=366)).isoformat()
+    kept, checked, pages = [], 0, 0
+    t_end = min(time.time() + 60 * int(c.get("minutes", 18)), c.get("_deadline", float("inf")))  # per-campaign budget, capped by its share of the run
+    while len(kept) < limit and pages < 8 and time.time() < t_end:
+        q = {"sic_codes": ",".join(c["sic_codes"]), "company_status": "active", "incorporated_to": cutoff,
+             "size": 100, "start_index": st["start_index"]}
+        if c.get("locations"):  # no locations = UK-wide
+            q["location"] = ",".join(c["locations"])
+        res = ch("/advanced-search/companies", q)
+        items = res.get("items", [])
+        pages += 1
+        if not items:
+            st["start_index"] = 0  # wrapped: start again next run (seen.json stops repeats)
+            break
+        for it in items:
+            if len(kept) >= limit or time.time() > t_end:
+                break
+            st["start_index"] += 1  # only firms actually looked at, so a full run never skips the rest of a page
+            num = it.get("company_number", "")
+            if not num or num in seen:
+                continue
+            seen[num] = TODAY.isoformat()
+            checked += 1
+            if it.get("company_type") not in ("ltd", "llp"):
+                continue
+            if str(c.get("niche", "")).startswith("web_") and re.search(r"\b(recruit\w*|staffing|agency|labour|personnel|workforce|supply)\b", it.get("company_name", "").lower()):
+                continue  # labour and staffing agencies registered under trade SIC codes are not trades
+            a = it.get("registered_office_address", {})
+            if is_virtual(a):
+                continue
+            prof = ch(f"/company/{num}")
+            acc = (prof.get("accounts", {}).get("last_accounts", {}) or {}).get("type", "")
+            if acc in ("dormant", "null"):
+                continue
+            site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip())
+            emails, pages_ok = {}, 0
+            if site:
+                base = urllib.parse.urlparse(site)
+                origin, dom = f"{base.scheme}://{base.netloc}", root_domain(base.netloc)
+                for p in PATHS:
+                    page = fetch(site if p == "" else origin + p)
+                    if not page:
+                        continue
+                    pages_ok += 1
+                    for how, e in find(page):
+                        if e not in emails and root_domain(e.split("@")[1]) == dom:
+                            emails[e] = {"email": e, "url": site if p == "" else origin + p, "how": how}
+                    time.sleep(0.3)
+            mx = mx_ok(root_domain(urllib.parse.urlparse(site).netloc)) if site else None
+            off = ch(f"/company/{num}/officers", {"items_per_page": 35})
+            directors = [o.get("name") for o in off.get("items", []) if not o.get("resigned_on") and o.get("officer_role") in ("director", "llp-designated-member", "llp-member")]
+            kept.append({
+                "company": it.get("company_name"), "company_number": num, "legal_form": it.get("company_type"),
+                "incorporated": it.get("date_of_creation"), "sic_codes": it.get("sic_codes", []),
+                "registered_office": addr_text(a), "accounts_type": acc,
+                "website": site, "website_how": site_how, "pages_ok": pages_ok,
+                "emails": list(emails.values())[:6], "mx_ok": mx,
+                "active_directors": directors[:6], "signals": signals(num, acc),
+                "status": "precheck_pass" if (site and emails and mx and not (site_how or "").endswith("check_owner")) else ("needs_email" if site else "needs_website"),
+            })
+    if str(c.get("niche", "")).startswith("web_"):
+        for f in kept:
+            if f.get("website"):
+                home = fetch(f["website"])
+                f["weak_signals"] = weak_signals(home, f["website"]) if home else ["site did not load"]
+        add_pagespeed(kept)
+    store.send_firms(name, kept)
+    good = sum(1 for k in kept if k["status"] == "precheck_pass")
+    print(f"{label(c)}: {checked} listed, {len(kept)} kept, {good} with website + own-domain email + MX")
+
+
+OVERPASS = "https://overpass-api.de/api/interpreter"
+
+
+def weak_signals(page, url):
+    low = page.lower()
+    out = []
+    if url.startswith("http://"):
+        out.append("no https")
+    if 'name="viewport"' not in low and "name='viewport'" not in low:
+        out.append("not mobile-friendly (no viewport tag)")
+    yrs = [int(y) for y in re.findall(r"(?:©|&copy;|copyright)\s*(?:\d{4}\s*[-–]\s*)?(20\d\d)", low)]
+    if yrs and max(yrs) <= 2021:
+        out.append(f"copyright {max(yrs)}")
+    if "tel:" not in low:
+        out.append("no tap-to-call link")
+    if "<form" not in low:
+        out.append("no quote or contact form on the home page")
+    return out
+
+
+PSI_KEY = os.environ.get("PSI_API_KEY", "").strip()
+
+
+def pagespeed(url):
+    """Google PageSpeed Insights (mobile). Free; uses PSI_API_KEY if set (25,000 a day), else the small keyless quota."""
+    q = {"url": url, "strategy": "mobile", "category": ["performance", "seo", "accessibility"]}
+    if PSI_KEY:
+        q["key"] = PSI_KEY
+    try:
+        with urllib.request.urlopen("https://www.googleapis.com/pagespeedonline/v5/runPagespeed?" + urllib.parse.urlencode(q, doseq=True), timeout=90) as r:
+            cats = json.loads(r.read()).get("lighthouseResult", {}).get("categories", {})
+        return {k: round((v.get("score") or 0) * 100) for k, v in cats.items()}
+    except Exception as e:
+        return {"error": str(e)[:80]}
+
+
+def add_pagespeed(firms):
+    for f in firms:
+        if f.get("website") and not (f.get("website_how") or "").endswith("check_owner"):
+            f["pagespeed"] = pagespeed(f["website"])
+            ps = f["pagespeed"]
+            weak = f.setdefault("weak_signals", [])
+            if ps.get("performance", 100) < 60: weak.append(f"mobile performance {ps['performance']}")
+            if ps.get("seo", 100) < 85: weak.append(f"SEO {ps['seo']}")
+            if ps.get("accessibility", 100) < 75: weak.append(f"accessibility {ps['accessibility']}")
+
+
+def run_osm(c, state, seen):
+    """Website outreach: OSM trades across the UK. Keeps firms with a weak site (type A) or no site (type B)."""
+    name = c["name"]
+    limit = int(c.get("max_per_day", 40))
+    t_end = min(time.time() + 60 * int(c.get("minutes", 15)), c.get("_deadline", float("inf")))
+    sel = "".join(f'nwr["{k}"="{v}"](area.a);' for k, v in (t.split("=") for t in c["osm_tags"]))
+    area = c.get("osm_area", 'area["ISO3166-1"="GB"][admin_level=2]')
+    q = f'[out:json][timeout:180];{area}->.a;({sel});out tags center;'
+    try:
+        req = urllib.request.Request(OVERPASS, data=urllib.parse.urlencode({"data": q}).encode(),
+                                     headers={"User-Agent": "HWK-prospect/1.0 (info@hwkholdings.com)"})
+        with urllib.request.urlopen(req, timeout=200) as r:
+            els = json.loads(r.read()).get("elements", [])
+    except Exception as e:
+        print(f"{label(c)}: map lookup failed ({type(e).__name__} {getattr(e, 'code', '')})")
+        els = []
+    kept, checked = [], 0
+    for el in els:
+        if len(kept) >= limit or time.time() > t_end:
+            break
+        tg = el.get("tags", {})
+        key = f"osm:{el.get('type')}/{el.get('id')}"
+        if key in seen or not tg.get("name"):
+            continue
+        seen[key] = TODAY.isoformat()
+        checked += 1
+        site = tg.get("website") or tg.get("contact:website") or ""
+        if site and not site.startswith("http"):
+            site = "https://" + site
+        listed_email = (tg.get("email") or tg.get("contact:email") or "").lower()
+        emails, weak, pages_ok = {}, [], 0
+        if site:
+            base = urllib.parse.urlparse(site)
+            origin, dom = f"{base.scheme}://{base.netloc}", root_domain(base.netloc)
+            home = fetch(site)
+            if not home:
+                continue
+            weak = weak_signals(home, site)
+            if not weak:
+                continue  # modern site: not a prospect
+            for p in PATHS:
+                page = home if p == "" else fetch(origin + p)
+                if not page:
+                    continue
+                pages_ok += 1
+                for how, e in find(page):
+                    if e not in emails and root_domain(e.split("@")[1]) == dom:
+                        emails[e] = {"email": e, "url": site if p == "" else origin + p, "how": how}
+                time.sleep(0.3)
+        if listed_email and listed_email not in emails:
+            emails[listed_email] = {"email": listed_email, "url": f"https://www.openstreetmap.org/{el.get('type')}/{el.get('id')}", "how": "osm_listing"}
+        if not emails:
+            continue
+        mx = mx_ok(next(iter(emails)).split("@")[1])
+        ps = pagespeed(site) if site else {}
+        kept.append({"pagespeed": ps,
+            "company": tg.get("name"), "osm": f"https://www.openstreetmap.org/{el.get('type')}/{el.get('id')}",
+            "type": "A" if site else "B", "website": site or None, "weak_signals": weak,
+            "phone": tg.get("phone") or tg.get("contact:phone"), "postcode": tg.get("addr:postcode"),
+            "emails": list(emails.values())[:6], "mx_ok": mx, "pages_ok": pages_ok,
+            "status": "precheck_pass" if mx else "no_mx",
+            "todo": "Companies House check (ltd, active), reviews, preview, why_buy",
+        })
+    store.send_firms(name, kept)
+    print(f"{label(c)}: {checked} OSM listings checked, {len(kept)} kept (weak or no site, with email)")
+
+
+def label(c):
+    """Name for the public log: client campaigns are never named."""
+    return "client campaign" if str(c.get("niche", "")).startswith("client_") else c["name"]
+
+
+def main():
+    print("keys: " + ", ".join(f"{n} {'set' if os.environ.get(n) else 'not set'}" for n in ("CH_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY", "PSI_API_KEY")))
+    if not store.ready():
+        return 1
+    if not KEY:
+        print("CH_API_KEY missing: Companies House campaigns cannot run")
+        return 1
+    cfg, state, seen = store.load("campaigns"), store.load("state") or {}, store.Seen()
+    print(f"{len(seen)} firms already seen")
+    only = os.environ.get("CAMPAIGN", "").strip()
+    run_end = time.time() + 60 * float(os.environ.get("RUN_MINUTES") or 85)
+    todo = [c for c in cfg["campaigns"] if c.get("active") and (not only or c["name"] == only)]
+    # Campaigns with "rotate": "<group>" take turns: each run takes the next k of the group.
+    if not only:
+        groups = {}
+        for c in todo:
+            if c.get("rotate"):
+                groups.setdefault(c["rotate"], []).append(c["name"])
+        turn, pick = int(state.get("_turn", 0)), set()
+        for g, names in groups.items():
+            k = min(int(cfg.get("rotate", {}).get(g, len(names))), len(names))
+            pick |= {names[(turn * k + i) % len(names)] for i in range(k)}
+        state["_turn"] = turn + 1
+        todo = [c for c in todo if not c.get("rotate") or c["name"] in pick]
+    failed = 0
+    for i, c in enumerate(todo):
+        left = run_end - time.time()
+        if left <= 30:
+            print(f"{label(c)}: skipped, run time cap reached")
+            continue
+        c["_deadline"] = time.time() + left / (len(todo) - i)
+        _search_cap[0] = _search_used[0] + -(-(SEARCH_MAX - _search_used[0]) // (len(todo) - i))
+        before = set(seen)
+        try:
+            (run_osm if c.get("source") == "osm" else run_campaign)(c, state, seen)
+        except Exception as e:  # one campaign failing must not stop the others
+            failed += 1
+            for k in set(seen) - before:  # not saved, so look at these firms again next time
+                seen.pop(k)
+            print(f"{label(c)}: FAILED ({type(e).__name__} {getattr(e, 'code', '')})")
+        store.save("state", "main", json.dumps(state))
+        seen.store()
+    print(f"web searches used: {_search_used[0]}")
+    return 1 if todo and failed == len(todo) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
