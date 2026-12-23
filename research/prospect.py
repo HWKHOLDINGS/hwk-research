@@ -251,28 +251,76 @@ def signals(number, accounts_type):
     return out
 
 
+# Trades with no industry code of their own are listed by company name instead (one word at a time).
+NAME_SEARCH = {"web_paving": ["paving", "driveways", "driveway", "patios"]}
+TRADE_WORDS = {
+    "web_roofing": r"roof|slat(e|er|ing)|\btil(er|ing)|thatch|gutter|lead ?work|asphalt",
+    "web_paving": r"pav(e|ing|er|ers|iour|iours)\b|drive(s|way|ways)?\b|patio|landscap|groundwork|resin",
+    "web_landscaping": r"landscap|garden|lawn|turf|fenc|patio|decking|horticultur|grounds ?(care|maintenance)",
+}
+NOT_TRADE = re.compile(r"\b(transport|logistics|haulage|survey\w*|consult\w*|training|academy|lifting|cranes?|rig|rigging|erection|erectors?"
+                       r"|hire|plant|loos|toilets|marine|pipework|bolting|ipaf|memorials?|shutters?|shopfronts?|sips|asbestos|rail|railways?"
+                       r"|civils?|engineer\w*|systems?|structureclad|fabrications?|farms?|tree|trees|arborists?|arboricultur\w*|carpentry|damp"
+                       r"|software|media|investments?|estates?|lettings|import|export|wholesale|manufactur\w*|franchis\w*|fantastic)\b", re.I)
+
+
+def is_trade(niche, name):
+    """Website campaigns: is this a firm of that trade, going by its name? A trade word always wins; otherwise a clear
+    sign of another business drops it. A plain name (e.g. a surname) is kept, except where firms are listed by name."""
+    words = TRADE_WORDS.get(niche)
+    if not words:
+        return True
+    if re.search(words, name, re.I) and not re.search(r"\bfantastic (gardeners|services)\b", name, re.I):
+        return True
+    return niche not in NAME_SEARCH and not NOT_TRADE.search(name)
+
+
+def sweep_pool():
+    """Marks firms from the last 7 days that are not in the trade, so the daily task does not spend checks on them."""
+    since, n = (TODAY - dt.timedelta(days=7)).isoformat(), 0
+    for niche in TRADE_WORDS:
+        for r in store.rows(store.POOL, ("campaign", "eq", f"{niche}_ch"), ("run_on", "gte", since)):
+            if r.get("status") != "not_a_trade" and not is_trade(niche, r.get("company") or ""):
+                store.update(store.POOL, [("id", "eq", r["id"])], {"status": "not_a_trade"})
+                n += 1
+    print(f"pool: {n} firms marked not a trade")
+
+
 def run_campaign(c, state, seen):
     name = c["name"]
     st = state.setdefault(name, {"start_index": 0})
     limit = int(c.get("max_per_day", 50))
     cutoff = (TODAY - dt.timedelta(days=366)).isoformat()
-    kept, checked, pages = [], 0, 0
+    kept, checked, pages, dropped = [], 0, 0, 0
+    names = list(NAME_SEARCH.get(c.get("niche"), []))
+    marks = st.setdefault("names", {}) if names else {}
     t_end = min(time.time() + 60 * int(c.get("minutes", 18)), c.get("_deadline", float("inf")))  # per-campaign budget, capped by its share of the run
     while len(kept) < limit and pages < 8 and time.time() < t_end:
-        q = {"sic_codes": ",".join(c["sic_codes"]), "company_status": "active", "incorporated_to": cutoff,
-             "size": 100, "start_index": st["start_index"]}
+        q = {"company_status": "active", "incorporated_to": cutoff, "size": 100}
+        if names:
+            q.update(company_name_includes=names[0], start_index=marks.get(names[0], 0))
+        else:
+            q.update(sic_codes=",".join(c["sic_codes"]), start_index=st["start_index"])
         if c.get("locations"):  # no locations = UK-wide
             q["location"] = ",".join(c["locations"])
         res = ch("/advanced-search/companies", q)
         items = res.get("items", [])
         pages += 1
+        if not items and names:  # this word is finished: start it again another day and move to the next
+            marks[names.pop(0)] = 0
+            if not names:
+                break
+            continue
         if not items:
             st["start_index"] = 0  # wrapped: start again next run (seen.json stops repeats)
             break
         for it in items:
             if len(kept) >= limit or time.time() > t_end:
                 break
-            st["start_index"] += 1  # only firms actually looked at, so a full run never skips the rest of a page
+            if names:
+                marks[names[0]] = marks.get(names[0], 0) + 1
+            else:
+                st["start_index"] += 1  # only firms actually looked at, so a full run never skips the rest of a page
             num = it.get("company_number", "")
             if not num or num in seen:
                 continue
@@ -282,6 +330,9 @@ def run_campaign(c, state, seen):
                 continue
             if str(c.get("niche", "")).startswith("web_") and re.search(r"\b(recruit\w*|staffing|agency|labour|personnel|workforce|supply)\b", it.get("company_name", "").lower()):
                 continue  # labour and staffing agencies registered under trade SIC codes are not trades
+            if not is_trade(c.get("niche"), it.get("company_name", "")):
+                dropped += 1
+                continue
             a = it.get("registered_office_address", {})
             if is_virtual(a):
                 continue
@@ -323,7 +374,7 @@ def run_campaign(c, state, seen):
         add_pagespeed(kept)
     store.send_firms(name, kept)
     good = sum(1 for k in kept if k["status"] == "precheck_pass")
-    print(f"{label(c)}: {checked} listed, {len(kept)} kept, {good} with website + own-domain email + MX")
+    print(f"{label(c)}: {checked} listed, {dropped} not a trade, {len(kept)} kept, {good} with website + own-domain email + MX")
 
 
 OVERPASS = ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
@@ -478,6 +529,10 @@ def main():
             pick |= {names[(turn * k + i) % len(names)] for i in range(k)}
         state["_turn"] = turn + 1
         todo = [c for c in todo if not c.get("rotate") or c["name"] in pick]
+    try:
+        sweep_pool()
+    except Exception as e:  # tidying must never stop the research
+        print(f"pool sweep failed ({type(e).__name__} {getattr(e, 'code', '')})")
     failed = 0
     for i, c in enumerate(todo):
         left = run_end - time.time()
