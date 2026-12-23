@@ -326,7 +326,7 @@ def run_campaign(c, state, seen):
     print(f"{label(c)}: {checked} listed, {len(kept)} kept, {good} with website + own-domain email + MX")
 
 
-OVERPASS = "https://overpass-api.de/api/interpreter"
+OVERPASS = ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
 
 
 def weak_signals(page, url):
@@ -381,14 +381,23 @@ def run_osm(c, state, seen):
     sel = "".join(f'nwr["{k}"="{v}"](area.a);' for k, v in (t.split("=") for t in c["osm_tags"]))
     area = c.get("osm_area", 'area["ISO3166-1"="GB"][admin_level=2]')
     q = f'[out:json][timeout:180];{area}->.a;({sel});out tags center;'
-    try:
-        req = urllib.request.Request(OVERPASS, data=urllib.parse.urlencode({"data": q}).encode(),
-                                     headers={"User-Agent": "HWK-prospect/1.0 (info@hwkholdings.com)"})
-        with urllib.request.urlopen(req, timeout=200) as r:
-            els = json.loads(r.read()).get("elements", [])
-    except Exception as e:
-        print(f"{label(c)}: map lookup failed ({type(e).__name__} {getattr(e, 'code', '')})")
-        els = []
+    els, problem = None, ""
+    for attempt in range(4):  # the free map servers are often busy: wait, then try the other one
+        host = OVERPASS[attempt % len(OVERPASS)]
+        try:
+            req = urllib.request.Request(host, data=urllib.parse.urlencode({"data": q}).encode(),
+                                         headers={"User-Agent": "HWK-prospect/1.0 (info@hwkholdings.com)"})
+            with urllib.request.urlopen(req, timeout=200) as r:
+                els = json.loads(r.read()).get("elements", [])
+            break
+        except Exception as e:
+            problem = f"{type(e).__name__} {getattr(e, 'code', '')}"
+            if time.time() > t_end:
+                break
+            time.sleep(20 * (attempt + 1))
+    if els is None:
+        print(f"{label(c)}: map lookup failed ({problem})")
+        return
     kept, checked = [], 0
     for el in els:
         if len(kept) >= limit or time.time() > t_end:
