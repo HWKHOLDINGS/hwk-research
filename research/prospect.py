@@ -340,6 +340,10 @@ def run_campaign(c, state, seen):
             acc = (prof.get("accounts", {}).get("last_accounts", {}) or {}).get("type", "")
             if acc in ("dormant", "null") or acc in c.get("skip_accounts", []):
                 continue  # skip_accounts: account types filed by firms too small for this campaign
+            off = ch(f"/company/{num}/officers", {"items_per_page": 35})
+            directors = [o.get("name") for o in off.get("items", []) if not o.get("resigned_on") and o.get("officer_role") in ("director", "llp-designated-member", "llp-member")]
+            if len(directors) < c.get("min_directors", 2 if str(c.get("niche", "")).startswith("client_") else 0):
+                continue  # client audiences start at about 10 staff: one-director companies almost never fit
             site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip())
             emails, pages_ok = {}, 0
             if site:
@@ -355,8 +359,6 @@ def run_campaign(c, state, seen):
                             emails[e] = {"email": e, "url": site if p == "" else origin + p, "how": how}
                     time.sleep(0.3)
             mx = mx_ok(root_domain(urllib.parse.urlparse(site).netloc)) if site else None
-            off = ch(f"/company/{num}/officers", {"items_per_page": 35})
-            directors = [o.get("name") for o in off.get("items", []) if not o.get("resigned_on") and o.get("officer_role") in ("director", "llp-designated-member", "llp-member")]
             kept.append({
                 "company": it.get("company_name"), "company_number": num, "legal_form": it.get("company_type"),
                 "incorporated": it.get("date_of_creation"), "sic_codes": it.get("sic_codes", []),
