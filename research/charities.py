@@ -73,22 +73,13 @@ def reserve(cfg):
     print(f"charities reserved: {n} pool rows, {m} parked")
 
 
-def target_reached(cfg):
-    stop = cfg.get("stop_at")
-    if not stop:
-        return False
-    live = [r for r in store.rows(stop["table"]) if r.get("status") not in ("struck", "rejected")]
-    print(f"charities target: {len(live)} of {stop['count']}")
-    return len(live) >= stop["count"]
-
-
 def main(limit=120, minutes=40):
     if not store.ready():
         return 1
     cfg = store.load("charities") or {}
     reserve(cfg)
-    if target_reached(cfg):
-        print("charities: target reached, search is off")
+    if cfg.get("off") or store.target_reached(cfg.get("stop_at")):
+        print("charities: search is off")
         return 0
     seen = store.Seen()
     charities = table("charity")

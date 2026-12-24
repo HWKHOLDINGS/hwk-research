@@ -105,6 +105,15 @@ def load(name):
     return json.loads(got[-1]["value"]) if got else None
 
 
+def target_reached(stop):
+    """True when a target list is full: {"table": id, "count": n}. Struck and rejected rows do not count."""
+    if not stop:
+        return False
+    live = sum(r.get("status") not in ("struck", "rejected") for r in rows(stop["table"]))
+    print(f"target list: {live} of {stop['count']}")
+    return live >= stop["count"]
+
+
 def pool_keys(r):
     """Every key the research uses for the firm in one pool row."""
     try:

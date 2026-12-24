@@ -338,8 +338,8 @@ def run_campaign(c, state, seen):
                 continue
             prof = ch(f"/company/{num}")
             acc = (prof.get("accounts", {}).get("last_accounts", {}) or {}).get("type", "")
-            if acc in ("dormant", "null"):
-                continue
+            if acc in ("dormant", "null") or acc in c.get("skip_accounts", []):
+                continue  # skip_accounts: account types filed by firms too small for this campaign
             site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip())
             emails, pages_ok = {}, 0
             if site:
@@ -514,9 +514,14 @@ def main():
         return 1
     cfg, state, seen = store.load("campaigns"), store.load("state") or {}, store.Seen()
     print(f"{len(seen)} firms already seen")
+    extra = store.load("campaigns_update") or {}  # changes on top of the base list: same name replaces, new name adds
+    byname = {c["name"]: c for c in cfg["campaigns"]}
+    byname.update({c["name"]: c for c in extra.get("campaigns", [])})
     only = os.environ.get("CAMPAIGN", "").strip()
     run_end = time.time() + 60 * float(os.environ.get("RUN_MINUTES") or 85)
-    todo = [c for c in cfg["campaigns"] if c.get("active") and (not only or c["name"] == only)]
+    todo = [c for c in byname.values() if c.get("active") and (not only or c["name"] == only)]
+    if store.target_reached(extra.get("client_stop")):
+        todo = [c for c in todo if not str(c.get("niche", "")).startswith("client_")]
     # Campaigns with "rotate": "<group>" take turns: each run takes the next k of the group.
     if not only:
         groups = {}
@@ -539,7 +544,7 @@ def main():
         if left <= 30:
             print(f"{label(c)}: skipped, run time cap reached")
             continue
-        c["_deadline"] = time.time() + left / (len(todo) - i)
+        c["_deadline"] = time.time() + left * c.get("weight", 1) / sum(x.get("weight", 1) for x in todo[i:])
         _search_cap[0] = _search_used[0] + -(-(SEARCH_MAX - _search_used[0]) // (len(todo) - i))
         before = set(seen)
         try:
