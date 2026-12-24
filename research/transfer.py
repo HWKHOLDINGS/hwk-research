@@ -55,15 +55,17 @@ def main():
     for r in src:
         d = pick(r)
         town, region = where.get(norm(d.get("postcode")), ("", ""))
+        if str(r["id"]) in cfg.get("include", {}):  # checked by hand (e.g. a retired postcode)
+            town, region = cfg["include"][str(r["id"])], "London"
         n = d.get("employees")
         dup = mail(r.get("email")) in have or norm(r.get("company_number")) in have
-        ok = not dup and (region == "London" or r["id"] in cfg.get("include", [])) and r["id"] not in cfg.get("exclude", [])
+        ok = not dup and region == "London"
         report.append([r["id"], r["company"], d.get("postcode"), town, region, n, "dup" if dup else "move" if ok else "stay"])
         if ok and go:
             store.insert(cfg["to"], [{
                 "audience": "Main", "company": r["company"], "company_number": r["company_number"],
                 "legal_form": "Charity" if str(r["company_number"]).startswith("CC") else "Charitable company",
-                "town": f"London ({town})" if region == "London" else town, "sector": "Charity", "website": r["website"],
+                "town": f"London ({town})", "sector": "Charity", "website": r["website"],
                 "headcount": f"{int(n)} employees (Charity Commission register)" if n else "not stated on the register",
                 "headcount_source": r.get("headcount_source") or d.get("register_url") or "",
                 "contact_name": r["contact_name"], "contact_role": r.get("contact_role") or "", "email": r["email"],
