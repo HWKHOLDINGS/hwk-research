@@ -336,13 +336,16 @@ def run_campaign(c, state, seen):
             a = it.get("registered_office_address", {})
             if is_virtual(a):
                 continue
+            client = str(c.get("niche", "")).startswith("client_")
+            if client and re.search(r"\b(holdings?|bidco|topco|midco|gp|nominees?|trustees?|spv)\b", it.get("company_name", ""), re.I):
+                continue  # shells of bigger groups, not firms with their own office and staff
             prof = ch(f"/company/{num}")
             acc = (prof.get("accounts", {}).get("last_accounts", {}) or {}).get("type", "")
-            if acc in ("dormant", "null") or acc in c.get("skip_accounts", []):
+            if acc in ("dormant", "null") or acc in c.get("skip_accounts", []) or (client and acc in ("audit-exemption-subsidiary", "group")):
                 continue  # skip_accounts: account types filed by firms too small for this campaign
             off = ch(f"/company/{num}/officers", {"items_per_page": 35})
             directors = [o.get("name") for o in off.get("items", []) if not o.get("resigned_on") and o.get("officer_role") in ("director", "llp-designated-member", "llp-member")]
-            if len(directors) < c.get("min_directors", 2 if str(c.get("niche", "")).startswith("client_") else 0):
+            if len(directors) < c.get("min_directors", 2 if client else 0):
                 continue  # client audiences start at about 10 staff: one-director companies almost never fit
             site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip())
             emails, pages_ok = {}, 0
