@@ -50,9 +50,46 @@ def first(d, *keys):
     return None
 
 
+def reserve(cfg):
+    """Private settings decide who the charities are for. "offer" is written on every recent pool row, and any charity
+    saved for our own outreach is parked (never drafted) while "park" is set."""
+    since, n, m = (P.TODAY - P.dt.timedelta(days=8)).isoformat(), 0, 0
+    if cfg.get("offer"):
+        for r in store.rows(store.POOL, ("campaign", "eq", "charities"), ("run_on", "gte", since)):
+            try:
+                d = json.loads(r.get("data") or "")
+            except ValueError:
+                continue
+            if d.get("suggested_offer") != cfg["offer"]:
+                d["suggested_offer"] = cfg["offer"]
+                store.update(store.POOL, [("id", "eq", r["id"])], {"data": json.dumps(d, separators=(",", ":"))})
+                n += 1
+    park = cfg.get("park")
+    if park:
+        todo = store.rows(park["table"], ("niche", "eq", park["niche"]), ("status", "eq", "needs_review"))
+        for r in todo:
+            store.update(park["table"], [("id", "eq", r["id"])], {"status": "parked_niche"})
+        m = len(todo)
+    print(f"charities reserved: {n} pool rows, {m} parked")
+
+
+def target_reached(cfg):
+    stop = cfg.get("stop_at")
+    if not stop:
+        return False
+    live = [r for r in store.rows(stop["table"]) if r.get("status") not in ("struck", "rejected")]
+    print(f"charities target: {len(live)} of {stop['count']}")
+    return len(live) >= stop["count"]
+
+
 def main(limit=120, minutes=40):
     if not store.ready():
         return 1
+    cfg = store.load("charities") or {}
+    reserve(cfg)
+    if target_reached(cfg):
+        print("charities: target reached, search is off")
+        return 0
     seen = store.Seen()
     charities = table("charity")
     print(f"charity rows: {len(charities)}")
@@ -103,13 +140,13 @@ def main(limit=120, minutes=40):
             "email_own_domain": own, "mx_ok": P.mx_ok(email.split("@")[1]),
             "employees": emp, "latest_income": income, "postcode": pc,
             "weak_signals": weak,
-            "suggested_offer": "website" if len(weak) >= 2 else "ai_outreach",
+            "suggested_offer": cfg.get("offer") or ("website" if len(weak) >= 2 else "ai_outreach"),
             "status": "precheck_pass",
         })
         time.sleep(0.2)
     store.send_firms("charities", kept)
     seen.store()
-    print(f"charities: {checked} checked, {len(kept)} kept ({sum(1 for k in kept if k['suggested_offer']=='website')} website-offer)")
+    print(f"charities: {checked} checked, {len(kept)} kept")
     return 0
 
 
