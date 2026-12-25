@@ -70,6 +70,36 @@ def ch(path, params=None):
     return {}
 
 
+class _NoAuth(urllib.request.HTTPRedirectHandler):
+    """The accounts file sits on another server, which refuses the Companies House key: do not pass it on."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return urllib.request.Request(newurl, headers={"Accept": "application/xhtml+xml"})
+
+
+EMPLOYEES = re.compile(r'name="[^"]*AverageNumberEmployeesDuringPeriod"[^>]*>(?:\s*<[^>]+>)*\s*([\d,]+)')
+_emp = collections.Counter()
+
+
+def employees(number):
+    """Average number of employees printed in the firm's latest filed accounts (None when not given or a scan)."""
+    try:
+        items = ch(f"/company/{number}/filing-history", {"category": "accounts", "items_per_page": 1}).get("items", [])
+        meta = (items[0].get("links") or {}).get("document_metadata") if items else None
+        if not meta:
+            _emp["no file"] += 1
+            return None
+        auth = base64.b64encode(f"{KEY}:".encode()).decode()
+        req = urllib.request.Request(meta + "/content", headers={"Authorization": f"Basic {auth}", "Accept": "application/xhtml+xml"})
+        with urllib.request.build_opener(_NoAuth).open(req, timeout=30) as r:
+            m = EMPLOYEES.search(r.read(8_000_000).decode("utf-8", "replace"))
+        n = int(m.group(1).replace(",", "")) if m else None
+        _emp["found" if n is not None else "not stated"] += 1
+        return n
+    except Exception as e:
+        _emp[f"{type(e).__name__} {getattr(e, 'code', '')}".strip()] += 1
+        return None
+
+
 def mx_ok(domain):
     try:
         with urllib.request.urlopen(f"https://dns.google/resolve?name={urllib.parse.quote(domain)}&type=MX", timeout=10) as r:
@@ -472,12 +502,17 @@ def run_campaign(c, state, seen):
             directors = [o.get("name") for o in off.get("items", []) if not o.get("resigned_on") and o.get("officer_role") in ("director", "llp-designated-member", "llp-member")]
             if len(directors) < c.get("min_directors", 2 if client else 0):
                 continue  # client audiences start at about 10 staff: one-director companies almost never fit
+            staff = employees(num) if not str(c.get("niche", "")).startswith("web_") else None
+            lo, hi = c.get("staff_range", (0, 10 ** 9))
+            if staff and not lo <= staff <= hi:
+                continue  # filed accounts show a size this campaign does not want (0 or blank proves nothing)
             site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip())
             emails, pages_ok, mx = site_details(site) if site else ([], 0, None)
             kept.append({
                 "company": it.get("company_name"), "company_number": num, "legal_form": it.get("company_type"),
                 "incorporated": it.get("date_of_creation"), "sic_codes": it.get("sic_codes", []),
                 "registered_office": addr_text(a), "accounts_type": acc,
+                "employees": staff, "employees_source": f"https://find-and-update.company-information.service.gov.uk/company/{num}/filing-history" if staff else None,
                 "website": site, "website_how": site_how, "pages_ok": pages_ok,
                 "emails": emails, "mx_ok": mx,
                 "active_directors": directors[:6], "signals": signals(num, acc),
@@ -678,7 +713,7 @@ def main():
             print(f"{label(c)}: FAILED ({type(e).__name__} {getattr(e, 'code', '')})")
         store.save("state", "main", json.dumps(state))
         seen.store()
-    print(f"web searches used: {_search_used[0]}")
+    print(f"web searches used: {_search_used[0]}; staff numbers from accounts: {dict(_emp)}")
     return 1 if todo and failed == len(todo) else 0
 
 
