@@ -11,11 +11,15 @@ For each active campaign:
 It never guesses an email address.
 """
 import base64
+import collections
+import concurrent.futures
 import datetime as dt
+import itertools
 import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -178,10 +182,50 @@ def osm_site(name, town=""):
 DIRECTORIES = ("checkatrade", "yell.", "trustatrader", "mybuilder", "ratedpeople", "facebook.", "linkedin.", "instagram.",
                "companieshouse", "company-information.service.gov.uk", "endole", "opencorporates", "bark.com", "houzz",
                "trustpilot", "google.", "yelp.", "thomsonlocal", "192.com", "cylex", "freeindex", "scoot.", "find-open",
-               "x.com", "twitter.", "tiktok.", "youtube.", "wikipedia", "gov.uk", "bing.", "duckduckgo")
-SEARCH_MAX = int(os.environ.get("SEARCH_RUN_MAX", "10"))  # free plan: about 1,000 a month
+               "/x.com", "twitter.", "tiktok.", "youtube.", "wikipedia", "gov.uk", "bing.", "duckduckgo",
+               # company-data, job and professional listings: they print names and numbers of firms they do not belong to
+               "pomanda", "northdata", "zoominfo", "dnb.com", "companycheck", "company-check", "globaldatabase", "rocketreach",
+               "apollo.io", "crunchbase", "pitchbook", "glassdoor", "indeed.", "reed.co.uk", "totaljobs", "cv-library", "creditsafe",
+               "checkcompany", "checkfree", "companiesintheuk", "bizdb", "duedil", "bloomberg", "kompass", "b2bhint", "companywall",
+               "vat-search", "lawsociety", "sra.org", "legal500", "chambers.com", "reviewsolicitors", "clutch.co", "icaew", "accaglobal",
+               "imdb.", "mandy.com", "fca.org", "unbiased.co", "vouchedfor", "nextdoor", "gowork", "amazon.", "ebay.", "reddit.")
+TINYFISH = os.environ.get("TINYFISH_API_KEY", "").strip()  # free: 30 searches a minute, 500 an hour (checked 26 Dec 2026)
+TF_HOUR, TF_GAP = 480, 2.1
+SEARCH_MAX = int(os.environ.get("SEARCH_RUN_MAX") or (700 if TINYFISH else 10))  # Tavily free plan: about 1,000 a month
 _search_used = [0]
 _search_cap = [SEARCH_MAX]  # raised campaign by campaign so the first one cannot use them all
+
+
+_tf_times, _tf_lock, _tf_off = collections.deque(), threading.Lock(), [False]
+
+
+def tf_ready():
+    while _tf_times and time.time() - _tf_times[0] > 3600:
+        _tf_times.popleft()
+    return bool(TINYFISH) and not _tf_off[0] and len(_tf_times) < TF_HOUR
+
+
+def tinyfish(query):
+    """Result addresses from the free TinyFish search; [] when this hour's free searches are used up."""
+    with _tf_lock:
+        if not tf_ready():
+            return []
+        if _tf_times and time.time() - _tf_times[-1] < TF_GAP:
+            time.sleep(TF_GAP - (time.time() - _tf_times[-1]))
+        _tf_times.append(time.time())
+    req = urllib.request.Request("https://api.search.tinyfish.ai?" + urllib.parse.urlencode({"query": query, "location": "GB", "language": "en"}),
+                                 headers={"X-API-Key": TINYFISH, "Accept": "application/json", "User-Agent": "HWK-prospect/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return [x.get("url") or "" for x in json.loads(r.read()).get("results", [])][:6]
+    except Exception:
+        _tf_fail[0] += 1
+        if _tf_fail[0] >= 5:
+            _tf_off[0] = True  # bad key or limit reached: stop for this run rather than keep knocking
+        raise
+
+
+_tf_fail = [0]
 
 
 def search_api(query):
@@ -192,7 +236,11 @@ def search_api(query):
     urls = []
     exa, tav = os.environ.get("EXA_API_KEY"), os.environ.get("TAVILY_API_KEY")
     try:
-        if exa:
+        if TINYFISH:
+            if tf_ready():
+                urls = tinyfish(query.replace('"', ""))
+                _search_used[0] += 1
+        elif exa:
             req = urllib.request.Request("https://api.exa.ai/search", method="POST",
                                          data=json.dumps({"query": query, "numResults": 5, "type": "keyword"}).encode(),
                                          headers={"x-api-key": exa, "Content-Type": "application/json"})
@@ -218,19 +266,96 @@ def search_site(name, number, town=""):
     words = core_words(name)
     phrase = " ".join(words)
     num = number.lstrip("0")
+    marks = [w for w in words if len(w) > 2 and w not in GENERIC] + (["".join(w[0] for w in words)] if len(words) > 2 else [])
     for u in search_api(f'"{name}" {town}'.strip()):
         base = urllib.parse.urlparse(u)
         home = f"{base.scheme}://{base.netloc}"
+        own_name = any(m in base.netloc.lower().replace("-", "") for m in marks)
         for url in dict.fromkeys([home, u]):
+            if url != home and not own_name:
+                continue  # an inner page of a site not named after the firm is usually a listing about it
             page = fetch(url)
             if not page:
                 continue
             if number in page or (num and len(num) >= 6 and re.search(rf"\b0*{num}\b", page)):
                 return home, "company_number_on_site"
             text = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", re.sub(r"<[^>]+>", " ", page.lower()).replace("&", " and ")))
-            if phrase and f" {phrase} " in f" {text} " and re.search(r"\b(limited|ltd|llp)\b", text):
+            if own_name and phrase and f" {phrase} " in f" {text} " and re.search(r"\b(limited|ltd|llp)\b", text):
                 return home, "name_on_site"
     return None, None
+
+
+def site_details(site):
+    """Own-domain emails published on the site, pages read, and whether its domain accepts mail."""
+    emails, pages_ok = {}, 0
+    base = urllib.parse.urlparse(site)
+    origin, dom = f"{base.scheme}://{base.netloc}", root_domain(base.netloc)
+    for p in PATHS:
+        page = fetch(site if p == "" else origin + p)
+        if not page:
+            continue
+        pages_ok += 1
+        for how, e in find(page):
+            if e not in emails and root_domain(e.split("@")[1]) == dom:
+                emails[e] = {"email": e, "url": site if p == "" else origin + p, "how": how}
+        time.sleep(0.3)
+    return list(emails.values())[:6], pages_ok, mx_ok(dom)
+
+
+def retry_pool(campaigns, tables, minutes=30, most=240):
+    """Firms kept earlier without a website: one web search each. Found: the row is completed and dated today, so the
+    daily tasks see it. Not found: marked so it is not searched again. Needs the free TinyFish key."""
+    if not TINYFISH:
+        return
+    end = time.time() + 60 * minutes
+    done = {(r.get("detail") or "").split(" | ")[0].strip() for r in store.rows(store.LOG, ("event", "eq", "precheck_checked"))}
+    for t in tables:
+        done |= {str(r["company_number"]) for r in store.rows(t) if r.get("company_number")}
+    queues = []
+    for name in campaigns:
+        q = []
+        for r in store.rows(store.POOL, ("campaign", "eq", name), ("status", "eq", "needs_website")):
+            try:
+                d = json.loads(r.get("data") or "{}")
+            except ValueError:
+                continue
+            if d.get("company_number") and not d.get("web_searched") and r["firm_key"] not in done and d["company_number"] not in done:
+                q.append((r, d))
+        queues.append(sorted(q, key=lambda x: -x[0]["id"]))
+    waiting = sum(map(len, queues))
+    work = [x for group in itertools.zip_longest(*queues) for x in group if x][:most]  # campaigns take turns, newest first
+
+    def one(item):
+        r, d = item
+        if time.time() > end or not tf_ready():
+            return None
+        parts = [x.strip() for x in (d.get("registered_office") or "").split(",")]
+        fails = _tf_fail[0]
+        site, how = search_site(d["company"], d["company_number"], parts[-2] if len(parts) > 2 else "")
+        if not site and _tf_fail[0] > fails:
+            return None  # a search failed: leave the firm for another run
+        d["web_searched"], new = TODAY.isoformat(), {}
+        if site:
+            emails, pages, mx = site_details(site)
+            d.update(website=site, website_how=how, emails=emails, pages_ok=pages, mx_ok=mx,
+                     status="precheck_pass" if emails and mx else "needs_email")
+            if r["campaign"].startswith("web_"):
+                home = fetch(site)
+                d["weak_signals"] = weak_signals(home, site) if home else ["site did not load"]
+            new = {"status": d["status"], "run_on": TODAY.isoformat()}
+        store.update(store.POOL, [("id", "eq", r["id"])], dict(new, data=json.dumps(d, ensure_ascii=False)))
+        return d.get("status")
+
+    def safe(item):
+        try:
+            return one(item)
+        except Exception as e:  # one firm must never stop the rest
+            print(f"retry failed: {type(e).__name__} {getattr(e, 'code', '')}")
+
+    with concurrent.futures.ThreadPoolExecutor(6) as ex:
+        got = collections.Counter(ex.map(safe, work))
+    got.pop(None, 0)
+    print(f"no-website backlog: {waiting} waiting, {sum(got.values())} searched, {got['precheck_pass']} now with website and email, {got['needs_email']} with website only")
 
 
 def signals(number, accounts_type):
@@ -348,26 +473,13 @@ def run_campaign(c, state, seen):
             if len(directors) < c.get("min_directors", 2 if client else 0):
                 continue  # client audiences start at about 10 staff: one-director companies almost never fit
             site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip())
-            emails, pages_ok = {}, 0
-            if site:
-                base = urllib.parse.urlparse(site)
-                origin, dom = f"{base.scheme}://{base.netloc}", root_domain(base.netloc)
-                for p in PATHS:
-                    page = fetch(site if p == "" else origin + p)
-                    if not page:
-                        continue
-                    pages_ok += 1
-                    for how, e in find(page):
-                        if e not in emails and root_domain(e.split("@")[1]) == dom:
-                            emails[e] = {"email": e, "url": site if p == "" else origin + p, "how": how}
-                    time.sleep(0.3)
-            mx = mx_ok(root_domain(urllib.parse.urlparse(site).netloc)) if site else None
+            emails, pages_ok, mx = site_details(site) if site else ([], 0, None)
             kept.append({
                 "company": it.get("company_name"), "company_number": num, "legal_form": it.get("company_type"),
                 "incorporated": it.get("date_of_creation"), "sic_codes": it.get("sic_codes", []),
                 "registered_office": addr_text(a), "accounts_type": acc,
                 "website": site, "website_how": site_how, "pages_ok": pages_ok,
-                "emails": list(emails.values())[:6], "mx_ok": mx,
+                "emails": emails, "mx_ok": mx,
                 "active_directors": directors[:6], "signals": signals(num, acc),
                 "status": "precheck_pass" if (site and emails and mx and not (site_how or "").endswith("check_owner")) else ("needs_email" if site else "needs_website"),
             })
@@ -511,7 +623,7 @@ def label(c):
 
 
 def main():
-    print("keys: " + ", ".join(f"{n} {'set' if os.environ.get(n) else 'not set'}" for n in ("CH_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY", "PSI_API_KEY")))
+    print("keys: " + ", ".join(f"{n} {'set' if os.environ.get(n) else 'not set'}" for n in ("CH_API_KEY", "TINYFISH_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY", "PSI_API_KEY")))
     if not store.ready():
         return 1
     if not KEY:
@@ -543,6 +655,11 @@ def main():
         sweep_pool()
     except Exception as e:  # tidying must never stop the research
         print(f"pool sweep failed ({type(e).__name__} {getattr(e, 'code', '')})")
+    try:
+        stop = (extra.get("client_stop") or {}).get("table")
+        retry_pool([c["name"] for c in todo if c.get("source") != "osm"], [store.CONTACTS, store.REJECTS] + ([stop] if stop else []))
+    except Exception as e:
+        print(f"no-website backlog failed ({type(e).__name__} {getattr(e, 'code', '')})")
     failed = 0
     for i, c in enumerate(todo):
         left = run_end - time.time()

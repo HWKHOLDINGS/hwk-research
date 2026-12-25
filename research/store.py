@@ -15,6 +15,7 @@ if BASE and not BASE.startswith("http"):
     BASE = "https://" + BASE
 KEY = os.environ.get("N8N_API_KEY", "").strip()
 POOL, REQS, STATE = "NiJbAB42sQANhkAi", "QmjR2NMwIAyIU80i", "nzTDXGDzMXdZxN7i"
+LOG, CONTACTS, REJECTS = "6qQUWYLZAp8gIDVP", "LzWdUu8snBaNN86j", "ZN2PII7dI0FCF39y"
 RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M")
 
 
