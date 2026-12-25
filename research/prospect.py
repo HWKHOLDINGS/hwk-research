@@ -337,8 +337,8 @@ def run_campaign(c, state, seen):
             if is_virtual(a):
                 continue
             client = str(c.get("niche", "")).startswith("client_")
-            if client and re.search(r"\b(holdings?|bidco|topco|midco|gp|nominees?|trustees?|spv)\b", it.get("company_name", ""), re.I):
-                continue  # shells of bigger groups, not firms with their own office and staff
+            if client and re.search(r"\b(holdings?|bidco|topco|midco|gp|nominees?|trustees?|spv|general partner|funds?(?! (?:manag|advis|partner))|feeder|carry|carried interest|mortgages?|reit)\b", it.get("company_name", ""), re.I):
+                continue  # shells and fund vehicles, not firms with their own office and staff
             prof = ch(f"/company/{num}")
             acc = (prof.get("accounts", {}).get("last_accounts", {}) or {}).get("type", "")
             if acc in ("dormant", "null") or acc in c.get("skip_accounts", []) or (client and acc in ("audit-exemption-subsidiary", "group")):
