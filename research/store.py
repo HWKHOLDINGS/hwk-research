@@ -5,6 +5,8 @@ through the n8n public API (no workflow executions used). Logs show counts only,
 import datetime as dt
 import json
 import os
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -16,6 +18,32 @@ if BASE and not BASE.startswith("http"):
 KEY = os.environ.get("N8N_API_KEY", "").strip()
 POOL, REQS, STATE = "NiJbAB42sQANhkAi", "QmjR2NMwIAyIU80i", "nzTDXGDzMXdZxN7i"
 LOG, CONTACTS, REJECTS = "6qQUWYLZAp8gIDVP", "LzWdUu8snBaNN86j", "ZN2PII7dI0FCF39y"
+EMAILS = "VdOAoQDMfXYj5tW5"
+
+
+def _quiet(kind, err, tb, *_):
+    """Run logs are public. A crash shows only the kind of error and where in our code, never its message: that can hold a
+    web address, a firm's name or an email."""
+    where = []
+    while tb:
+        where.append(f"{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}")
+        tb = tb.tb_next
+    print(f"stopped: {getattr(kind, '__name__', 'error')} {getattr(err, 'code', '')} at {' > '.join(where)}", file=sys.stderr)
+
+
+sys.excepthook = _quiet
+threading.excepthook = lambda a: _quiet(a.exc_type, a.exc_value, a.exc_traceback)
+
+
+def run_input(name):
+    """A manual run's setting, read from the event file: anything passed as an environment variable is printed in the public log."""
+    try:
+        with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+            return str((json.load(f).get("inputs") or {}).get(name) or "").strip()
+    except (KeyError, OSError, ValueError):
+        return ""
+
+
 RUN_ID = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M")
 
 

@@ -35,8 +35,6 @@ jobs:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
           PSI_API_KEY: ${{ secrets.PSI_API_KEY }}
-          CAMPAIGN: ${{ github.event.inputs.campaign }}
-          RUN_MINUTES: ${{ github.event.inputs.minutes }}
           JOB_PART: a
   phones:
     runs-on: ubuntu-latest

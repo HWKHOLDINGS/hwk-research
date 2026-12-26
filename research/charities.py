@@ -39,7 +39,7 @@ def table(name):
             raw = z.read(z.namelist()[0]).decode("utf-8-sig")
             return json.loads(raw)
         except Exception as e:
-            print(f"{name}: {u} failed {e}")
+            print(f"register file failed: {type(e).__name__} {getattr(e, 'code', '')}")
     return []
 
 

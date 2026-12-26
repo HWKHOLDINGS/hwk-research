@@ -22,6 +22,17 @@ CF_ATTR = re.compile(r'data-cfemail="([0-9a-fA-F]+)"')
 CF_LINK = re.compile(r"/cdn-cgi/l/email-protection#([0-9a-fA-F]+)")
 MAILTO = re.compile(r'mailto:([^"\'?>\s]+)', re.I)
 CO_NUM = re.compile(r"(?:company|registered|reg\.?)\s*(?:no\.?|number|num)?[\s:#.]*((?:SC|NI|OC|SO|NC)?\d{6,8})", re.I)
+PERSONAL = re.compile(  # personal-type mailboxes: free webmail and home broadband. The account may belong to a person, not the firm.
+    r"@(?:(?:gmail|googlemail|hotmail|outlook|live|msn|yahoo|ymail|rocketmail|aol|gmx|protonmail|btinternet|btconnect|btopenworld|virginmedia"
+    r"|ntlworld|blueyonder|talktalk|tiscali|freeserve|lineone|supanet|fsmail|fsnet|fastmail|hushmail|tutanota|tuta|yandex|icloud)\.[a-z.]{2,6}"
+    r"|(?:me|mac|sky|mail|email|zoho|plus|post|aim|inbox|usa)\.com|(?:virgin|orange|tesco|wanadoo|talk21|plusnet|onetel|madasafish)\.(?:net|com|co\.uk)"
+    r"|o2\.co\.uk|uwclub\.net|proton\.me|pm\.me|(?:[\w-]+\.)?(?:force9|f9|freeuk|clara|demon)\.(?:co\.uk|com|net))$", re.I)
+
+
+def personal(email):
+    return bool(PERSONAL.search((email or "").strip()))
+
+
 BAD = ("example.com", "sentry", "wixpress", "domain.com", "email.com", "yourname", ".png", ".jpg", ".webp", ".svg", ".gif")
 
 
@@ -87,7 +98,9 @@ def research(firm):
             continue
         out["pages_ok"] += 1
         for how, e in find(page):
-            if e not in seen:
+            if personal(e):
+                out["personal_type_seen"] = True  # noted, never saved
+            elif e not in seen:
                 seen[e] = {"email": e, "url": url, "how": how, "own_domain": root_domain(e.split("@")[1]) == dom}
         if not out["company_number"]:
             m = CO_NUM.search(html.unescape(re.sub(r"<[^>]+>", " ", page)))
@@ -99,11 +112,32 @@ def research(firm):
     return out
 
 
+def hold_personal():
+    """No firm may be ready with a personal-type address, whichever job saved it. Not-yet-emailed contacts found from the
+    start date on are held, with their waiting first email. Earlier ones are listed privately only."""
+    import store
+    since, held, older = "2026-12-27", 0, 0
+    for status in ("queued", "needs_review"):
+        for r in store.rows(store.CONTACTS, ("status", "eq", status)):
+            if not personal(r.get("email")) or r.get("sent_at") or r.get("niche") == "test":
+                continue
+            if str(r.get("checked_on") or "") < since:
+                older += 1
+                continue
+            store.update(store.CONTACTS, [("id", "eq", r["id"])], {"status": "held_personal_email"})
+            store.update(store.EMAILS, [("email", "eq", r["email"]), ("state", "eq", "approved")], {"state": "held"})
+            store.insert(store.LOG, [{"ts": store.now(), "event": "held_personal_email", "email": "", "niche": r.get("niche") or "",
+                                      "detail": f"contact {r['id']} | {r.get('company')} | needs the firm's own business address"}])
+            held += 1
+    print(f"personal-type addresses: {held} contacts held, {older} from before the rule left as they are")
+
+
 def main():
     sys.path.insert(0, str(HERE))
     import store
     if not store.ready():
         return 1
+    hold_personal()
     reqs = store.rows(store.REQS, ("pushed_at", "isEmpty", None))
     hits = 0
     for q in reqs[:MAX_FIRMS]:

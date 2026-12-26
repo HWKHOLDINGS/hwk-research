@@ -29,7 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import store  # noqa: E402
-from finder import fetch, find, root_domain, PATHS  # noqa: E402
+from finder import fetch, find, personal, root_domain, PATHS  # noqa: E402
 
 CH = "https://api.company-information.service.gov.uk"
 KEY = os.environ.get("CH_API_KEY", "").strip()
@@ -261,7 +261,33 @@ def tinyfish(query):
 _tf_fail = [0]
 
 
+STREET = re.compile(r"\d|\b(road|street|lane|avenue|house|floor|unit|suite|court|building|park|way|drive|close|place|square|centre|center|works|farm|office|flat|c/o|po box)\b", re.I)
+_queries, _held_back = [], [0]
+
+
+def safe_query(name, town=""):
+    """The only text ever sent to an outside search service: the firm's registered name and its town. The services have no
+    data agreement with us, so an email address, a phone number or anything that is not clearly a town is taken out first."""
+    n = re.sub(r"\S*@\S*|https?://\S*", " ", name or "")
+    n = re.sub(r"\+?\(?\d[\d\s().-]{6,}\d", " ", n)
+    n = re.sub(r"\s+", " ", re.sub(r"[^\w &'().,/+-]", " ", n)).strip()[:120]
+    t = re.sub(r"\s+", " ", town or "").strip()
+    if t and (len(t) > 30 or STREET.search(t) or not re.fullmatch(r"[A-Za-z][A-Za-z '.-]+", t)):
+        t = ""
+        _held_back[0] += 1
+    q = f"{n} {t}".strip() if len(n) > 2 else ""
+    if q and q not in _queries:
+        _queries.append(q)
+    return q
+
+
 def search_api(query):
+    if not query:
+        return []
+    return _search(query)
+
+
+def _search(query):
     """Free-tier web search APIs (keys are GitHub secrets; nothing runs without a key).
     Tavily: 1,000 searches a month free; Exa: $10 credit a month free (no card on either). Exa first, then Tavily."""
     if _search_used[0] >= min(SEARCH_MAX, _search_cap[0]):
@@ -271,7 +297,7 @@ def search_api(query):
     try:
         if TINYFISH:
             if tf_ready():
-                urls = tinyfish(query.replace('"', ""))
+                urls = tinyfish(query)
                 _search_used[0] += 1
         elif exa:
             req = urllib.request.Request("https://api.exa.ai/search", method="POST",
@@ -301,7 +327,7 @@ def search_site(name, number, town=""):
     num = number.lstrip("0")
     plain = GENERIC | {"solicitors", "solicitor", "law", "legal", "lawyers", "capital", "staffing", "care", "healthcare", "talent"}
     marks = [w for w in words if len(w) > 2 and w not in plain] + ["".join(words)] + (["".join(w[0] for w in words)] if len(words) > 2 else [])
-    for u in search_api(f'"{name}" {town}'.strip()):
+    for u in search_api(safe_query(name, town)):
         base = urllib.parse.urlparse(u)
         root = root_domain(base.netloc)
         own_name = any(m in root.replace("-", "") for m in marks)
@@ -314,7 +340,7 @@ def search_site(name, number, town=""):
             page = fetch(url)
             if not page:
                 continue
-            if number in page or (num and len(num) >= 6 and re.search(rf"\b0*{num}\b", page)):
+            if num and len(num) >= 5 and (number in page or re.search(rf"\b0*{num}\b", page)):
                 return home, "company_number_on_site"
             text = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", re.sub(r"<[^>]+>", " ", page.lower()).replace("&", " and ")))
             if own_name and phrase and f" {phrase} " in f" {text} " and re.search(r"\b(limited|ltd|llp)\b", text):
@@ -351,7 +377,12 @@ def retry_pool(campaigns, tables, minutes=30, most=240):
     done = {(r.get("detail") or "").split(" | ")[0].strip() for r in store.rows(store.LOG, ("event", "eq", "precheck_checked"))}
     for t in tables:
         done |= {str(r["company_number"]) for r in store.rows(t) if r.get("company_number")}
-    queues = []
+    queues, common = [], collections.Counter()
+
+    def place_of(d):
+        parts = [x.strip() for x in (d.get("registered_office") or "").split(",")]
+        return parts[-2] if len(parts) > 2 else ""
+
     for name in campaigns:
         q = []
         wrong = store.rows(store.POOL, ("campaign", "eq", name), ("status", "eq", "needs_email"), ("data", "like", "%.ltds.uk%"))
@@ -360,6 +391,7 @@ def retry_pool(campaigns, tables, minutes=30, most=240):
                 d = json.loads(r.get("data") or "{}")
             except ValueError:
                 continue
+            common[place_of(d).lower()] += 1
             if r["status"] == "needs_email":  # 26 Dec 2026: a company directory was taken for the firm's own site
                 d.update(website=None, website_how=None, emails=[], pages_ok=0, mx_ok=None, status="needs_website")
                 store.update(store.POOL, [("id", "eq", r["id"])], {"status": "needs_website", "data": json.dumps(d, ensure_ascii=False)})
@@ -374,9 +406,9 @@ def retry_pool(campaigns, tables, minutes=30, most=240):
         r, d = item
         if time.time() > end or not tf_ready():
             return None
-        parts = [x.strip() for x in (d.get("registered_office") or "").split(",")]
         fails = _tf_fail[0]
-        site, how = search_site(d["company"], d["company_number"], parts[-2] if len(parts) > 2 else "")
+        place = place_of(d)
+        site, how = search_site(d["company"], d["company_number"], place if common[place.lower()] >= 3 else "")
         if not site and _tf_fail[0] > fails:
             return None  # a search failed: leave the firm for another run
         d["web_searched"], new = f"{TODAY} {SEARCH_MARK}", {}
@@ -440,7 +472,7 @@ def is_trade(niche, name):
     words = TRADE_WORDS.get(niche)
     if not words:
         return True
-    if re.search(words, name, re.I) and not re.search(r"\bfantastic (gardeners|services)\b", name, re.I):
+    if re.search(words, name, re.I) and not re.search(r"\bfantastic\b", name, re.I):
         return True
     return niche not in NAME_SEARCH and not NOT_TRADE.search(name)
 
@@ -591,6 +623,43 @@ def add_pagespeed(firms):
             if ps.get("accessibility", 100) < 75: weak.append(f"accessibility {ps['accessibility']}")
 
 
+HELD = "held_personal_email"  # only a personal-type address is published; the address itself is not kept
+
+
+def business_address(name, town):
+    """The firm's own site and own-domain email, for a firm listed only with a personal-type address. None when not found."""
+    site, _ = search_site(name, "", town)
+    if not site:
+        return None
+    emails, pages, mx = site_details(site)
+    home = fetch(site) if emails and mx else ""
+    return (site, {e["email"]: e for e in emails}, weak_signals(home, site), pages) if home else None
+
+
+def hold_pool():
+    """Firms already in the pool as ready to check, but only with a personal-type address: look once, then hold."""
+    since, n, fixed = (TODAY - dt.timedelta(days=30)).isoformat(), 0, 0
+    for r in store.rows(store.POOL, ("campaign", "like", "%_osm"), ("status", "eq", "precheck_pass"), ("run_on", "gte", since)):
+        try:
+            d = json.loads(r.get("data") or "{}")
+        except ValueError:
+            continue
+        mails = [e.get("email") for e in d.get("emails", [])]
+        own = [e for e in d.get("emails", []) if not personal(e.get("email"))]
+        if len(own) == len(mails):
+            continue
+        if not own:
+            found = business_address(d.get("company") or "", "") if tf_ready() else None
+            if found:
+                site, emails, weak, pages = found
+                d.update(website=site, weak_signals=weak, pages_ok=pages, type="A")
+                own, fixed = list(emails.values())[:6], fixed + 1
+        d.update(emails=own, status="precheck_pass" if own else HELD)
+        n += not own
+        store.update(store.POOL, [("id", "eq", r["id"])], {"status": d["status"], "data": json.dumps(d, ensure_ascii=False)})
+    print(f"pool: {n} firms held (only a personal-type address), {fixed} given their own business address")
+
+
 def run_osm(c, state, seen):
     """Website outreach: OSM trades across the UK. Keeps firms with a weak site (type A) or no site (type B)."""
     name = c["name"]
@@ -649,18 +718,26 @@ def run_osm(c, state, seen):
                     if e not in emails and root_domain(e.split("@")[1]) == dom:
                         emails[e] = {"email": e, "url": site if p == "" else origin + p, "how": how}
                 time.sleep(0.3)
-        if listed_email and listed_email not in emails:
+        held = personal(listed_email) and not emails
+        if held:  # look for the firm's own address first; hold it if there is none
+            found = business_address(tg["name"], tg.get("addr:city") or tg.get("addr:town") or "")
+            if found:
+                site, emails, weak, pages_ok = found
+                held = False
+                if not weak:
+                    continue  # it has a modern site of its own: not a prospect
+        if listed_email and not personal(listed_email) and listed_email not in emails:
             emails[listed_email] = {"email": listed_email, "url": f"https://www.openstreetmap.org/{el.get('type')}/{el.get('id')}", "how": "osm_listing"}
-        if not emails:
+        if not emails and not held:
             continue
-        mx = mx_ok(next(iter(emails)).split("@")[1])
+        mx = None if held else mx_ok(next(iter(emails)).split("@")[1])
         ps = pagespeed(site) if site else {}
         kept.append({"pagespeed": ps,
             "company": tg.get("name"), "osm": f"https://www.openstreetmap.org/{el.get('type')}/{el.get('id')}",
             "type": "A" if site else "B", "website": site or None, "weak_signals": weak,
             "phone": tg.get("phone") or tg.get("contact:phone"), "postcode": tg.get("addr:postcode"),
             "emails": list(emails.values())[:6], "mx_ok": mx, "pages_ok": pages_ok,
-            "status": "precheck_pass" if mx else "no_mx",
+            "status": HELD if held else "precheck_pass" if mx else "no_mx",
             "todo": "Companies House check (ltd, active), reviews, preview, why_buy",
         })
     store.send_firms(name, kept)
@@ -684,8 +761,8 @@ def main():
     extra = store.load("campaigns_update") or {}  # changes on top of the base list: same name replaces, new name adds
     byname = {c["name"]: c for c in cfg["campaigns"]}
     byname.update({c["name"]: c for c in extra.get("campaigns", [])})
-    only = os.environ.get("CAMPAIGN", "").strip()
-    run_end = time.time() + 60 * float(os.environ.get("RUN_MINUTES") or 85)
+    only = store.run_input("campaign")
+    run_end = time.time() + 60 * float(store.run_input("minutes") or 85)
     todo = [c for c in byname.values() if c.get("active") and (not only or c["name"] == only)]
     if store.target_reached(extra.get("client_stop")):
         todo = [c for c in todo if not str(c.get("niche", "")).startswith("client_")]
@@ -705,6 +782,10 @@ def main():
         sweep_pool()
     except Exception as e:  # tidying must never stop the research
         print(f"pool sweep failed ({type(e).__name__} {getattr(e, 'code', '')})")
+    try:
+        hold_pool()
+    except Exception as e:
+        print(f"personal-type check failed ({type(e).__name__} {getattr(e, 'code', '')})")
     try:
         stop = (extra.get("client_stop") or {}).get("table")
         retry_pool([c["name"] for c in todo if c.get("source") != "osm"], [store.CONTACTS, store.REJECTS] + ([stop] if stop else []))
@@ -728,6 +809,8 @@ def main():
             print(f"{label(c)}: FAILED ({type(e).__name__} {getattr(e, 'code', '')})")
         store.save("state", "main", json.dumps(state))
         seen.store()
+    store.save("search_queries", "main", json.dumps({"run": store.RUN_ID, "sent": len(_queries), "text": _queries[:400]}))  # private record of what was sent
+    print(f"search texts: {len(_queries)} sent, firm name and town only; {_held_back[0]} unclear towns left out")
     print(f"web searches used: {_search_used[0]}; staff numbers from accounts: {dict(_emp)}")
     return 1 if todo and failed == len(todo) else 0
 
