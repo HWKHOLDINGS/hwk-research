@@ -33,6 +33,43 @@ def personal(email):
     return bool(PERSONAL.search((email or "").strip()))
 
 
+TRADE = re.compile(r"roof|paving|driveway|patio|landscap|garden|clean|build|construct|joiner|carpent|decorat|paint|plumb|heating|electric|removal|recruit|account|itsupport")
+COMMON = {"limited", "company", "services", "service", "solutions", "group", "holdings", "contractors", "specialists", "london",
+          "england", "home", "homes", "property", "with", "and", "the"}
+
+
+def clear_match(email, company, contact=""):
+    """A personal-type address is accepted when it clearly matches the business (Chris, 27 Dec 2026): the firm's name or its
+    trade is in it, or it is the owner's name and fits the firm's initials. Same test as the email sender: change both together."""
+    local = (email or "").strip().lower().split("@")[0]
+    flat = re.sub(r"[^a-z]", "", local)
+    if not company or not flat:
+        return False
+    if TRADE.search(flat):
+        return True
+    words = [w for w in re.split(r"[^a-z0-9]+", re.sub(r"\b(ltd|limited|llp|plc)\b\.?", " ", company.lower())) if w]
+    if any(len(w) >= 4 and w not in COMMON and w in flat for w in words):
+        return True
+    lead = ""
+    for w in words:
+        if len(w) == 1:
+            lead += w
+            continue
+        if not lead and len(w) <= 3:
+            lead = w
+        break
+    parts = [p for p in re.split(r"[^a-z]+", local) if p]
+    first = ((contact or "").strip().lower().split() or [""])[0]
+    if len(parts) == 1 and len(first) >= 3 and flat.startswith(first) and len(flat) > len(first):
+        parts = [first, flat[len(first):]]
+    ini = "".join(p[0] for p in parts)
+    return len(ini) >= 2 and len(lead) >= 2 and lead.startswith(ini)
+
+
+def usable(email, company, contact=""):
+    return not personal(email) or clear_match(email, company, contact)
+
+
 BAD = ("example.com", "sentry", "wixpress", "domain.com", "email.com", "yourname", ".png", ".jpg", ".webp", ".svg", ".gif")
 
 
@@ -98,10 +135,11 @@ def research(firm):
             continue
         out["pages_ok"] += 1
         for how, e in find(page):
-            if personal(e):
+            if not usable(e, firm.get("firm")):
                 out["personal_type_seen"] = True  # noted, never saved
             elif e not in seen:
-                seen[e] = {"email": e, "url": url, "how": how, "own_domain": root_domain(e.split("@")[1]) == dom}
+                seen[e] = {"email": e, "url": url, "how": how, "own_domain": root_domain(e.split("@")[1]) == dom,
+                           **({"clear_match": True} if personal(e) else {})}
         if not out["company_number"]:
             m = CO_NUM.search(html.unescape(re.sub(r"<[^>]+>", " ", page)))
             if m:
@@ -113,13 +151,13 @@ def research(firm):
 
 
 def hold_personal():
-    """No firm may be ready with a personal-type address, whichever job saved it. Not-yet-emailed contacts found from the
+    """No firm may be ready with a personal-type address that does not clearly match it, whichever job saved it. Not-yet-emailed contacts found from the
     start date on are held, with their waiting first email. Earlier ones are listed privately only."""
     import store
     since, held, older = "2026-12-27", 0, 0
     for status in ("queued", "needs_review"):
         for r in store.rows(store.CONTACTS, ("status", "eq", status)):
-            if not personal(r.get("email")) or r.get("sent_at") or r.get("niche") == "test":
+            if usable(r.get("email"), r.get("company"), r.get("contact_name")) or r.get("sent_at") or r.get("niche") == "test":
                 continue
             if str(r.get("checked_on") or "") < since:
                 older += 1
@@ -127,9 +165,9 @@ def hold_personal():
             store.update(store.CONTACTS, [("id", "eq", r["id"])], {"status": "held_personal_email"})
             store.update(store.EMAILS, [("email", "eq", r["email"]), ("state", "eq", "approved")], {"state": "held"})
             store.insert(store.LOG, [{"ts": store.now(), "event": "held_personal_email", "email": "", "niche": r.get("niche") or "",
-                                      "detail": f"contact {r['id']} | {r.get('company')} | needs the firm's own business address"}])
+                                      "detail": f"contact {r['id']} | {r.get('company')} | address does not clearly match the business"}])
             held += 1
-    print(f"personal-type addresses: {held} contacts held, {older} from before the rule left as they are")
+    print(f"personal-type addresses with no clear match: {held} contacts held, {older} from before the rule left as they are")
 
 
 def main():
@@ -142,14 +180,14 @@ def main():
     hits = 0
     for q in reqs[:MAX_FIRMS]:
         r = research(q)
-        ok = any(e["own_domain"] for e in r["emails"])
+        ok = any(e["own_domain"] or e.get("clear_match") for e in r["emails"])
         hits += ok
         store.insert(store.POOL, [{
             "campaign": f"finder_{q.get('queue') or 'hwk'}", "run_on": time.strftime("%Y-%m-%d", time.gmtime()),
             "firm_key": str(r["held_id"]), "company": r["firm"] or "", "status": "has_email" if ok else "no_email",
             "data": json.dumps(r, separators=(",", ":"))[:9000], "imported_at": store.now()}])
         store.update(store.REQS, [("id", "eq", q["id"])], {"pushed_at": store.now()})
-    print(f"{len(reqs)} requests waiting, {min(len(reqs), MAX_FIRMS)} checked, {hits} with an own-domain email")
+    print(f"{len(reqs)} requests waiting, {min(len(reqs), MAX_FIRMS)} checked, {hits} with a usable email")
     return 0
 
 

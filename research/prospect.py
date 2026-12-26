@@ -29,7 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import store  # noqa: E402
-from finder import fetch, find, personal, root_domain, PATHS  # noqa: E402
+from finder import fetch, find, personal, root_domain, usable, PATHS  # noqa: E402
 
 CH = "https://api.company-information.service.gov.uk"
 KEY = os.environ.get("CH_API_KEY", "").strip()
@@ -371,9 +371,10 @@ def search_site(name, number, town=""):
     return None, None
 
 
-def site_details(site):
-    """Own-domain emails published on the site, pages read, and whether its domain accepts mail."""
-    emails, pages_ok = {}, 0
+def site_details(site, company=""):
+    """Own-domain emails published on the site, pages read, and whether the domain accepts mail. With no own-domain email,
+    a personal-type one that clearly matches the company counts."""
+    emails, matched, pages_ok = {}, {}, 0
     base = urllib.parse.urlparse(site)
     origin, dom = f"{base.scheme}://{base.netloc}", root_domain(base.netloc)
     for p in PATHS:
@@ -384,7 +385,11 @@ def site_details(site):
         for how, e in find(page):
             if e not in emails and root_domain(e.split("@")[1]) == dom:
                 emails[e] = {"email": e, "url": site if p == "" else origin + p, "how": how}
+            elif personal(e) and e not in matched and usable(e, company):
+                matched[e] = {"email": e, "url": site if p == "" else origin + p, "how": how, "clear_match": True}
         time.sleep(0.3)
+    if not emails and matched:
+        emails, dom = matched, next(iter(matched)).split("@")[1]
     return list(emails.values())[:6], pages_ok, mx_ok(dom)
 
 
@@ -438,7 +443,7 @@ def retry_pool(campaigns, tables, minutes=30, most=240):
             return None  # a search failed: leave the firm for another run
         d["web_searched"], new = f"{TODAY} {SEARCH_MARK}", {}
         if site:
-            emails, pages, mx = site_details(site)
+            emails, pages, mx = site_details(site, d["company"])
             d.update(website=site, website_how=how, emails=emails, pages_ok=pages, mx_ok=mx,
                      status="precheck_pass" if emails and mx else "needs_email")
             if r["campaign"].startswith("web_"):
@@ -579,7 +584,7 @@ def run_campaign(c, state, seen):
             if staff and not lo <= staff <= hi:
                 continue  # filed accounts show a size this campaign does not want (0 or blank proves nothing)
             site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip(), directors)
-            emails, pages_ok, mx = site_details(site) if site else ([], 0, None)
+            emails, pages_ok, mx = site_details(site, it.get("company_name", "")) if site else ([], 0, None)
             kept.append({
                 "company": it.get("company_name"), "company_number": num, "legal_form": it.get("company_type"),
                 "incorporated": it.get("date_of_creation"), "sic_codes": it.get("sic_codes", []),
@@ -598,7 +603,7 @@ def run_campaign(c, state, seen):
         add_pagespeed(kept)
     store.send_firms(name, kept)
     good = sum(1 for k in kept if k["status"] == "precheck_pass")
-    print(f"{label(c)}: {checked} listed, {dropped} not a trade, {len(kept)} kept, {good} with website + own-domain email + MX")
+    print(f"{label(c)}: {checked} listed, {dropped} not a trade, {len(kept)} kept, {good} with website + usable email + MX")
 
 
 OVERPASS = ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
@@ -648,7 +653,7 @@ def add_pagespeed(firms):
             if ps.get("accessibility", 100) < 75: weak.append(f"accessibility {ps['accessibility']}")
 
 
-HELD = "held_personal_email"  # only a personal-type address is published; the address itself is not kept
+HELD = "held_personal_email"  # only a personal-type address with no clear match is published; the address itself is not kept
 
 
 def business_address(name, town):
@@ -656,13 +661,13 @@ def business_address(name, town):
     site, _ = search_site(name, "", town) if may_search(name) else (None, None)
     if not site:
         return None
-    emails, pages, mx = site_details(site)
+    emails, pages, mx = site_details(site, name)
     home = fetch(site) if emails and mx else ""
     return (site, {e["email"]: e for e in emails}, weak_signals(home, site), pages) if home else None
 
 
 def hold_pool():
-    """Firms already in the pool as ready to check, but only with a personal-type address: look once, then hold."""
+    """Firms already in the pool as ready to check, but only with a personal-type address that does not clearly match: look once, then hold."""
     since, n, fixed = (TODAY - dt.timedelta(days=30)).isoformat(), 0, 0
     for r in store.rows(store.POOL, ("campaign", "like", "%_osm"), ("status", "eq", "precheck_pass"), ("run_on", "gte", since)):
         try:
@@ -670,7 +675,7 @@ def hold_pool():
         except ValueError:
             continue
         mails = [e.get("email") for e in d.get("emails", [])]
-        own = [e for e in d.get("emails", []) if not personal(e.get("email"))]
+        own = [e for e in d.get("emails", []) if usable(e.get("email"), d.get("company"))]
         if len(own) == len(mails):
             continue
         if not own:
@@ -682,7 +687,36 @@ def hold_pool():
         d.update(emails=own, status="precheck_pass" if own else HELD)
         n += not own
         store.update(store.POOL, [("id", "eq", r["id"])], {"status": d["status"], "data": json.dumps(d, ensure_ascii=False)})
-    print(f"pool: {n} firms held (only a personal-type address), {fixed} given their own business address")
+    print(f"pool: {n} firms held (only a personal-type address, no clear match), {fixed} given their own business address")
+
+
+def release_pool():
+    """Firms held before clear matches were accepted (27 Dec 2026): read the published address again, once."""
+    n = freed = 0
+    for r in store.rows(store.POOL, ("status", "eq", HELD)):
+        d = json.loads(r.get("data") or "{}")
+        m = re.search(r"/(node|way|relation)/(\d+)$", d.get("osm") or "")
+        if d.get("match_checked") or not m:
+            continue
+        req = urllib.request.Request(f"https://api.openstreetmap.org/api/0.6/{m[1]}/{m[2]}.json",
+                                     headers={"User-Agent": "HWK-prospect/1.0 (info@hwkholdings.com)"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as x:
+                tg = json.loads(x.read())["elements"][0].get("tags", {})
+        except urllib.error.HTTPError as e:
+            if e.code not in (404, 410):
+                continue  # busy: try again next run
+            tg = {}
+        except Exception:
+            continue
+        mail = (tg.get("email") or tg.get("contact:email") or "").strip().lower()
+        d["match_checked"], new, n = True, {}, n + 1
+        if "@" in mail and usable(mail, d.get("company")) and mx_ok(mail.split("@")[1]):
+            d.update(emails=[{"email": mail, "url": d["osm"], "how": "osm_listing", "clear_match": True}], mx_ok=True, status="precheck_pass")
+            new, freed = {"status": "precheck_pass", "run_on": TODAY.isoformat()}, freed + 1
+        store.update(store.POOL, [("id", "eq", r["id"])], dict(new, data=json.dumps(d, ensure_ascii=False)))
+        time.sleep(1)
+    print(f"pool: {n} held firms checked again, {freed} accepted (clear match)")
 
 
 def run_osm(c, state, seen):
@@ -743,7 +777,7 @@ def run_osm(c, state, seen):
                     if e not in emails and root_domain(e.split("@")[1]) == dom:
                         emails[e] = {"email": e, "url": site if p == "" else origin + p, "how": how}
                 time.sleep(0.3)
-        held = personal(listed_email) and not emails
+        held = bool(listed_email) and not usable(listed_email, tg["name"]) and not emails
         if held:  # look for the firm's own address first; hold it if there is none
             found = business_address(tg["name"], tg.get("addr:city") or tg.get("addr:town") or "")
             if found:
@@ -751,8 +785,8 @@ def run_osm(c, state, seen):
                 held = False
                 if not weak:
                     continue  # it has a modern site of its own: not a prospect
-        if listed_email and not personal(listed_email) and listed_email not in emails:
-            emails[listed_email] = {"email": listed_email, "url": f"https://www.openstreetmap.org/{el.get('type')}/{el.get('id')}", "how": "osm_listing"}
+        if listed_email and usable(listed_email, tg["name"]) and not (personal(listed_email) and emails) and listed_email not in emails:
+            emails[listed_email] = {"email": listed_email, "url": f"https://www.openstreetmap.org/{el.get('type')}/{el.get('id')}", "how": "osm_listing", **({"clear_match": True} if personal(listed_email) else {})}
         if not emails and not held:
             continue
         mx = None if held else mx_ok(next(iter(emails)).split("@")[1])
@@ -762,6 +796,7 @@ def run_osm(c, state, seen):
             "type": "A" if site else "B", "website": site or None, "weak_signals": weak,
             "phone": tg.get("phone") or tg.get("contact:phone"), "postcode": tg.get("addr:postcode"),
             "emails": list(emails.values())[:6], "mx_ok": mx, "pages_ok": pages_ok,
+            **({"match_checked": True} if held else {}),
             "status": HELD if held else "precheck_pass" if mx else "no_mx",
             "todo": "Companies House check (ltd, active), reviews, preview, why_buy",
         })
@@ -809,6 +844,7 @@ def main():
         print(f"pool sweep failed ({type(e).__name__} {getattr(e, 'code', '')})")
     try:
         hold_pool()
+        release_pool()
     except Exception as e:
         print(f"personal-type check failed ({type(e).__name__} {getattr(e, 'code', '')})")
     try:
