@@ -277,7 +277,7 @@ def safe_query(name, town=""):
     if t and (len(t) > 30 or STREET.search(t) or not re.fullmatch(r"[A-Za-z][A-Za-z '.-]+", t)):
         t = ""
         _held_back[0] += 1
-    q = f"{n} {t}".strip() if len(n) > 2 else ""
+    q = f"{n} {t}".strip() if len(REGISTERED.sub("", n).strip(" .,&-")) > 1 else ""
     if q and q not in _queries:
         _queries.append(q)
     return q
@@ -287,14 +287,11 @@ REGISTERED = re.compile(r"\b(ltd|limited|llp|plc|cic)\b\.?", re.I)
 
 
 def names_person(name, directors=()):
-    """True when the firm's name holds a director's first name and surname (Companies House style: "SMITH, John Paul")."""
-    words = set(re.findall(r"[a-z'-]+", (name or "").lower()))
-    for d in directors or ():
-        last, _, first = (d or "").lower().partition(",")
-        first = re.findall(r"[a-z'-]+", first)
-        if first and first[0] in words and set(re.findall(r"[a-z'-]+", last)) & words:
-            return True
-    return False
+    """True when the firm's name holds any director's surname (Companies House style: "SMITH, John Paul"). Surname alone is
+    enough: "SID SMITH LTD" may be run by Sidney Smith."""
+    words = set(re.findall(r"[a-z]+", (name or "").lower().replace("'", "")))
+    return any(set(w for w in re.findall(r"[a-z]+", (d or "").lower().partition(",")[0].replace("'", "")) if len(w) > 2) & words
+               for d in directors or ())
 
 
 def may_search(name, directors=()):
