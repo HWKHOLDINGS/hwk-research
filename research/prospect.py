@@ -146,7 +146,7 @@ def core_words(name):
     return re.findall(r"[a-z0-9]+", STOP.sub(" ", name.lower().replace("&", " and ")))
 
 
-def find_site(name, number, town=""):
+def find_site(name, number, town="", directors=()):
     """Website for a Companies House firm, kept only when it clearly belongs to that company (14 Dec 2026:
     tightened after guessed sites turned out to be other businesses).
     company_number_on_site = the company number is printed on the site (best);
@@ -169,6 +169,8 @@ def find_site(name, number, town=""):
             if distinctive and phrase and f" {phrase} " in f" {text} " and re.search(r"\b(limited|ltd|llp)\b", text):
                 return url, "name_on_site"
             break
+    if not may_search(name, directors):
+        return None, None
     url, how = osm_site(name, town)
     if url:
         return url, how
@@ -279,6 +281,30 @@ def safe_query(name, town=""):
     if q and q not in _queries:
         _queries.append(q)
     return q
+
+
+REGISTERED = re.compile(r"\b(ltd|limited|llp|plc|cic)\b\.?", re.I)
+
+
+def names_person(name, directors=()):
+    """True when the firm's name holds a director's first name and surname (Companies House style: "SMITH, John Paul")."""
+    words = set(re.findall(r"[a-z'-]+", (name or "").lower()))
+    for d in directors or ():
+        last, _, first = (d or "").lower().partition(",")
+        first = re.findall(r"[a-z'-]+", first)
+        if first and first[0] in words and set(re.findall(r"[a-z'-]+", last)) & words:
+            return True
+    return False
+
+
+def may_search(name, directors=()):
+    """A firm is searched by name only when it is a registered company and its name is not a person's name."""
+    ok = bool(REGISTERED.search(name or "")) and not names_person(name, directors)
+    _not_searched[0] += not ok
+    return ok
+
+
+_not_searched = [0]
 
 
 def search_api(query):
@@ -408,7 +434,9 @@ def retry_pool(campaigns, tables, minutes=30, most=240):
             return None
         fails = _tf_fail[0]
         place = place_of(d)
-        site, how = search_site(d["company"], d["company_number"], place if common[place.lower()] >= 3 else "")
+        site, how = None, None
+        if may_search(d["company"], d.get("active_directors")):
+            site, how = search_site(d["company"], d["company_number"], place if common[place.lower()] >= 3 else "")
         if not site and _tf_fail[0] > fails:
             return None  # a search failed: leave the firm for another run
         d["web_searched"], new = f"{TODAY} {SEARCH_MARK}", {}
@@ -553,7 +581,7 @@ def run_campaign(c, state, seen):
             lo, hi = c.get("staff_range", (0, 10 ** 9))
             if staff and not lo <= staff <= hi:
                 continue  # filed accounts show a size this campaign does not want (0 or blank proves nothing)
-            site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip())
+            site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip(), directors)
             emails, pages_ok, mx = site_details(site) if site else ([], 0, None)
             kept.append({
                 "company": it.get("company_name"), "company_number": num, "legal_form": it.get("company_type"),
@@ -628,7 +656,7 @@ HELD = "held_personal_email"  # only a personal-type address is published; the a
 
 def business_address(name, town):
     """The firm's own site and own-domain email, for a firm listed only with a personal-type address. None when not found."""
-    site, _ = search_site(name, "", town)
+    site, _ = search_site(name, "", town) if may_search(name) else (None, None)
     if not site:
         return None
     emails, pages, mx = site_details(site)
@@ -810,7 +838,7 @@ def main():
         store.save("state", "main", json.dumps(state))
         seen.store()
     store.save("search_queries", "main", json.dumps({"run": store.RUN_ID, "sent": len(_queries), "text": _queries[:400]}))  # private record of what was sent
-    print(f"search texts: {len(_queries)} sent, firm name and town only; {_held_back[0]} unclear towns left out")
+    print(f"search texts: {len(_queries)} sent, firm name and town only; {_held_back[0]} unclear towns left out; {_not_searched[0]} firms not searched (named after a person, or not a registered company)")
     print(f"web searches used: {_search_used[0]}; staff numbers from accounts: {dict(_emp)}")
     return 1 if todo and failed == len(todo) else 0
 
