@@ -20,6 +20,7 @@ PHONES, PREVIEWS = "J0D2R2MNAXQxVxlg", "1oUcYxNoGSsPQLVb"
 NICHES = ("recruitment", "it_msp", "accountancy")
 PAGES = ("", "/contact", "/contact-us", "/contact/", "/contact-us/", "/about", "/about-us")
 MOST = 200  # firms opened in one run
+FIRST_PASS = 317  # rows up to this id for AI firms came from the first run, which could pick a branch office: looked up again
 TEL = re.compile(r"""href\s*=\s*["']\s*tel:([^"']+)""", re.I)
 TEXT = re.compile(r"(?<![\d.\-/])(?:\+44[\s().-]*(?:\(?0\)?)?|0044[\s().-]*|\(?0)[\s().-]*[1-9](?:[\s().-]{0,3}\d){8,9}(?![\d])")
 
@@ -63,7 +64,7 @@ def look(site):
     for p in PAGES:
         url = site if p == "" else origin + p
         page = fetch(url)
-        for d, w in set(numbers(page)) if page else ():
+        for d, w in dict.fromkeys(numbers(page)) if page else ():
             score[d] += w + (0.5 if not d.startswith("07") else 0)  # an office line before a mobile
             where.setdefault(d, url)
         if score and p.startswith("/contact"):
@@ -71,7 +72,7 @@ def look(site):
         time.sleep(0.2)
     if not score:
         return None, None
-    best = max(score, key=score.get)
+    best = max(score, key=score.get)  # a tie goes to the number shown first, normally the main office
     return pretty(best), where[best]
 
 
@@ -79,7 +80,7 @@ def main():
     if not store.ready():
         return 1
     today = dt.date.today().isoformat()
-    have = {(r.get("email") or "").lower() for r in store.rows(PHONES)}
+    have = {(r.get("email") or "").lower() for r in store.rows(PHONES) if r["id"] > FIRST_PASS or str(r.get("niche", "")).startswith("web_")}  # the newest row counts
     contacts = [r for r in store.rows(store.CONTACTS) if r.get("email") and r["email"].lower() not in have]
     row = lambda r, phone, source: {"email": r["email"].lower(), "company": r.get("company") or "", "company_number": r.get("company_number") or "",
                                     "niche": r.get("niche") or "", "phone": phone or "", "source": source or "", "found_on": today, "status": "found" if phone else "none"}
