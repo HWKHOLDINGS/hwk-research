@@ -218,7 +218,8 @@ DIRECTORIES = ("checkatrade", "yell.", "trustatrader", "mybuilder", "ratedpeople
                "apollo.io", "crunchbase", "pitchbook", "glassdoor", "indeed.", "reed.co.uk", "totaljobs", "cv-library", "creditsafe",
                "checkcompany", "checkfree", "companiesintheuk", "bizdb", "duedil", "bloomberg", "kompass", "b2bhint", "companywall",
                "vat-search", "lawsociety", "sra.org", "legal500", "chambers.com", "reviewsolicitors", "clutch.co", "icaew", "accaglobal",
-               "imdb.", "mandy.com", "fca.org", "unbiased.co", "vouchedfor", "nextdoor", "gowork", "amazon.", "ebay.", "reddit.")
+               "imdb.", "mandy.com", "fca.org", "unbiased.co", "vouchedfor", "nextdoor", "gowork", "amazon.", "ebay.", "reddit.",
+               ".ltds.uk", "//ltds.uk", "//www.solicitors.com", "//solicitors.com", "starofservice", "tracxn", "signalhire", "lusha.")
 TINYFISH = os.environ.get("TINYFISH_API_KEY", "").strip()  # free: 30 searches a minute, 500 an hour (checked 26 Dec 2026)
 TF_HOUR, TF_GAP = 480, 2.1
 SEARCH_MAX = int(os.environ.get("SEARCH_RUN_MAX") or (700 if TINYFISH else 10))  # Tavily free plan: about 1,000 a month
@@ -243,11 +244,13 @@ def tinyfish(query):
         if _tf_times and time.time() - _tf_times[-1] < TF_GAP:
             time.sleep(TF_GAP - (time.time() - _tf_times[-1]))
         _tf_times.append(time.time())
-    req = urllib.request.Request("https://api.search.tinyfish.ai?" + urllib.parse.urlencode({"query": query, "location": "GB", "language": "en"}),
+    req = urllib.request.Request("https://api.search.tinyfish.ai?" + urllib.parse.urlencode({
+        "query": query, "location": "GB", "language": "en",
+        "exclude_domains": "find-and-update.company-information.service.gov.uk,endole.co.uk,facebook.com,linkedin.com,pomanda.com,yell.com"}),
                                  headers={"X-API-Key": TINYFISH, "Accept": "application/json", "User-Agent": "HWK-prospect/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
-            return [x.get("url") or "" for x in json.loads(r.read()).get("results", [])][:6]
+            return [x.get("url") or "" for x in json.loads(r.read()).get("results", [])]
     except Exception:
         _tf_fail[0] += 1
         if _tf_fail[0] >= 5:
@@ -287,7 +290,7 @@ def search_api(query):
     except Exception as e:
         _search_used[0] += 1
         print(f"search failed: {type(e).__name__} {getattr(e, 'code', '')}")
-    return [u for u in urls if u and not any(d in u.lower() for d in DIRECTORIES)]
+    return [u for u in urls if u and not any(d in u.lower() for d in DIRECTORIES)][:6]
 
 
 def search_site(name, number, town=""):
@@ -296,12 +299,16 @@ def search_site(name, number, town=""):
     words = core_words(name)
     phrase = " ".join(words)
     num = number.lstrip("0")
-    marks = [w for w in words if len(w) > 2 and w not in GENERIC] + (["".join(w[0] for w in words)] if len(words) > 2 else [])
+    plain = GENERIC | {"solicitors", "solicitor", "law", "legal", "lawyers", "capital", "staffing", "care", "healthcare", "talent"}
+    marks = [w for w in words if len(w) > 2 and w not in plain] + ["".join(words)] + (["".join(w[0] for w in words)] if len(words) > 2 else [])
     for u in search_api(f'"{name}" {town}'.strip()):
         base = urllib.parse.urlparse(u)
+        root = root_domain(base.netloc)
+        own_name = any(m in root.replace("-", "") for m in marks)
+        if not own_name and base.netloc.lower() not in (root, "www." + root):
+            continue  # a page on somebody else's site (company-name.directory.uk)
         home = f"{base.scheme}://{base.netloc}"
-        own_name = any(m in base.netloc.lower().replace("-", "") for m in marks)
-        for url in dict.fromkeys([home, u]):
+        for url in dict.fromkeys([home, u] + ([home + "/contact", home + "/privacy-policy"] if own_name else [])):
             if url != home and not own_name:
                 continue  # an inner page of a site not named after the firm is usually a listing about it
             page = fetch(url)
@@ -332,6 +339,9 @@ def site_details(site):
     return list(emails.values())[:6], pages_ok, mx_ok(dom)
 
 
+SEARCH_MARK = "v2"  # change it to search every firm again after the search itself has been improved
+
+
 def retry_pool(campaigns, tables, minutes=30, most=240):
     """Firms kept earlier without a website: one web search each. Found: the row is completed and dated today, so the
     daily tasks see it. Not found: marked so it is not searched again. Needs the free TinyFish key."""
@@ -344,14 +354,19 @@ def retry_pool(campaigns, tables, minutes=30, most=240):
     queues = []
     for name in campaigns:
         q = []
-        for r in store.rows(store.POOL, ("campaign", "eq", name), ("status", "eq", "needs_website")):
+        wrong = store.rows(store.POOL, ("campaign", "eq", name), ("status", "eq", "needs_email"), ("data", "like", "%.ltds.uk%"))
+        for r in store.rows(store.POOL, ("campaign", "eq", name), ("status", "eq", "needs_website")) + wrong:
             try:
                 d = json.loads(r.get("data") or "{}")
             except ValueError:
                 continue
-            if d.get("company_number") and not d.get("web_searched") and r["firm_key"] not in done and d["company_number"] not in done:
+            if r["status"] == "needs_email":  # 26 Dec 2026: a company directory was taken for the firm's own site
+                d.update(website=None, website_how=None, emails=[], pages_ok=0, mx_ok=None, status="needs_website")
+                store.update(store.POOL, [("id", "eq", r["id"])], {"status": "needs_website", "data": json.dumps(d, ensure_ascii=False)})
+            if d.get("company_number") and SEARCH_MARK not in str(d.get("web_searched")) and r["firm_key"] not in done and d["company_number"] not in done:
                 q.append((r, d))
-        queues.append(sorted(q, key=lambda x: -x[0]["id"]))
+        # firms with staff first: very small companies and subsidiaries rarely have a site of their own
+        queues.append(sorted(q, key=lambda x: (x[1].get("accounts_type") in ("micro-entity", "", "audit-exemption-subsidiary"), -x[0]["id"])))
     waiting = sum(map(len, queues))
     work = [x for group in itertools.zip_longest(*queues) for x in group if x][:most]  # campaigns take turns, newest first
 
@@ -364,7 +379,7 @@ def retry_pool(campaigns, tables, minutes=30, most=240):
         site, how = search_site(d["company"], d["company_number"], parts[-2] if len(parts) > 2 else "")
         if not site and _tf_fail[0] > fails:
             return None  # a search failed: leave the firm for another run
-        d["web_searched"], new = TODAY.isoformat(), {}
+        d["web_searched"], new = f"{TODAY} {SEARCH_MARK}", {}
         if site:
             emails, pages, mx = site_details(site)
             d.update(website=site, website_how=how, emails=emails, pages_ok=pages, mx_ok=mx,
@@ -515,7 +530,7 @@ def run_campaign(c, state, seen):
                 "employees": staff, "employees_source": f"https://find-and-update.company-information.service.gov.uk/company/{num}/filing-history" if staff else None,
                 "website": site, "website_how": site_how, "pages_ok": pages_ok,
                 "emails": emails, "mx_ok": mx,
-                "active_directors": directors[:6], "signals": signals(num, acc),
+                "active_directors": directors[:6], "signals": signals(num, acc), **({"web_searched": f"{TODAY} {SEARCH_MARK}"} if not site and tf_ready() else {}),
                 "status": "precheck_pass" if (site and emails and mx and not (site_how or "").endswith("check_owner")) else ("needs_email" if site else "needs_website"),
             })
     if str(c.get("niche", "")).startswith("web_"):
