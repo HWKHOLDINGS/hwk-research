@@ -489,6 +489,7 @@ TRADE_WORDS = {
     "web_roofing": r"roof|slat(e|er|ing)|\btil(er|ing)|thatch|gutter|lead ?work|asphalt",
     "web_paving": r"pav(e|ing|er|ers|iour|iours)\b|drive(s|way|ways)?\b|patio|landscap|groundwork|resin",
     "web_landscaping": r"landscap|garden|lawn|turf|fenc|patio|decking|horticultur|grounds ?(care|maintenance)",
+    "web_joinery": r"joiner|carpent|wood|timber|stair|door|window|kitchen|cabinet|furniture|bespoke|loft",
 }
 NOT_TRADE = re.compile(r"\b(transport|logistics|haulage|survey\w*|consult\w*|training|academy|lifting|cranes?|rig|rigging|erection|erectors?"
                        r"|hire|plant|loos|toilets|marine|pipework|bolting|ipaf|memorials?|shutters?|shopfronts?|sips|asbestos|rail|railways?"

@@ -76,9 +76,37 @@ def look(site):
     return pretty(best), where[best]
 
 
+KEEP_DAYS = 75  # a sequence takes about 60 days from the first email, more with weekends, pauses and busy inboxes
+
+
+def keep_links_live():
+    """A sample site must stay online for as long as emails link to it. Firms still waiting for their first email always have
+    at least KEEP_DAYS left; firms already emailed keep theirs until KEEP_DAYS after that email. Never shortens a date."""
+    today = dt.datetime.now(dt.timezone.utc)
+    when = lambda s: dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    need = {}
+    for r in store.rows(store.EMAILS, ("niche", "like", "web_%"), ("stage", "eq", 1)):
+        mail = (r.get("email") or "").lower()
+        if r.get("sent_at"):
+            need[mail] = (when(r["sent_at"]) + dt.timedelta(days=KEEP_DAYS),) * 2
+        elif r.get("state") in ("approved", "sending"):
+            need.setdefault(mail, (today + dt.timedelta(days=KEEP_DAYS), today + dt.timedelta(days=KEEP_DAYS + 15)))
+    n = 0
+    for p in store.rows(PREVIEWS, ("status", "eq", "live")):
+        least, new = need.get((p.get("email") or "").lower(), (None, None))
+        if least and new > today and (not p.get("expires_at") or when(p["expires_at"]) < least):
+            store.update(PREVIEWS, [("id", "eq", p["id"])], {"expires_at": new.isoformat()})
+            n += 1
+    print(f"sample sites: {len(need)} firms in an email sequence, {n} kept online for longer")
+
+
 def main():
     if not store.ready():
         return 1
+    try:
+        keep_links_live()
+    except Exception as e:  # must never stop the phone numbers
+        print(f"sample site dates failed: {type(e).__name__} {getattr(e, 'code', '')}")
     today = dt.date.today().isoformat()
     have = {(r.get("email") or "").lower() for r in store.rows(PHONES) if r["id"] > FIRST_PASS or str(r.get("niche", "")).startswith("web_")}  # the newest row counts
     contacts = [r for r in store.rows(store.CONTACTS) if r.get("email") and r["email"].lower() not in have]
