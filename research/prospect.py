@@ -497,9 +497,17 @@ NOT_TRADE = re.compile(r"\b(transport|logistics|haulage|survey\w*|consult\w*|tra
                        r"|software|media|investments?|estates?|lettings|import|export|wholesale|manufactur\w*|franchis\w*|fantastic)\b", re.I)
 
 
+# Fire and security installers: guarding, events, locksmiths, training, fireplaces and the like are a different business.
+NOT_FIRE_SECURITY = re.compile(r"\b(guard(s|ing)?|manned|patrols?|door supervis\w*|doormen|stewards?|stewarding|events?|close protection|bodyguards?|k9|k-9|dogs?"
+                               r"|key ?holding|locksmiths?|cyber\w*|recruit\w*|staffing|training|academy|investigat\w*|detectives?|risk assess\w*"
+                               r"|fireplaces?|firewood|fireworks|stoves?|pyrotechnics?|pizza|grill|holdings?|property|properties|lettings)\b", re.I)
+
+
 def is_trade(niche, name):
     """Website campaigns: is this a firm of that trade, going by its name? A trade word always wins; otherwise a clear
     sign of another business drops it. A plain name (e.g. a surname) is kept, except where firms are listed by name."""
+    if niche == "fire_security":
+        return not NOT_FIRE_SECURITY.search(name)
     words = TRADE_WORDS.get(niche)
     if not words:
         return True
@@ -525,7 +533,7 @@ def run_campaign(c, state, seen):
     limit = int(c.get("max_per_day", 50))
     cutoff = (TODAY - dt.timedelta(days=366)).isoformat()
     kept, checked, pages, dropped = [], 0, 0, 0
-    names = list(NAME_SEARCH.get(c.get("niche"), []))
+    names = list(c.get("name_words") or NAME_SEARCH.get(c.get("niche"), []))
     marks = st.setdefault("names", {}) if names else {}
     t_end = min(time.time() + 60 * int(c.get("minutes", 18)), c.get("_deadline", float("inf")))  # per-campaign budget, capped by its share of the run
     while len(kept) < limit and pages < 8 and time.time() < t_end:
@@ -822,9 +830,10 @@ def main():
     extra = store.load("campaigns_update") or {}  # changes on top of the base list: same name replaces, new name adds
     byname = {c["name"]: c for c in cfg["campaigns"]}
     byname.update({c["name"]: c for c in extra.get("campaigns", [])})
-    only = store.run_input("campaign")
-    run_end = time.time() + 60 * float(store.run_input("minutes") or 85)
-    todo = [c for c in byname.values() if c.get("active") and (not only or c["name"] == only)]
+    own = os.environ.get("OWN_JOB", "").strip()  # a campaign with a job of its own, so it takes no time from the others
+    only = own or store.run_input("campaign")
+    run_end = time.time() + 60 * float(store.run_input("minutes") or (38 if own else 85))
+    todo = [c for c in byname.values() if c.get("active") and (c["name"] == only if only else not c.get("own_job"))]
     if store.target_reached(extra.get("client_stop")):
         todo = [c for c in todo if not str(c.get("niche", "")).startswith("client_")]
     # Campaigns with "rotate": "<group>" take turns: each run takes the next k of the group.
@@ -840,17 +849,19 @@ def main():
         state["_turn"] = turn + 1
         todo = [c for c in todo if not c.get("rotate") or c["name"] in pick]
     try:
-        sweep_pool()
+        if not own:
+            sweep_pool()
     except Exception as e:  # tidying must never stop the research
         print(f"pool sweep failed ({type(e).__name__} {getattr(e, 'code', '')})")
     try:
-        hold_pool()
-        release_pool()
+        if not own:
+            hold_pool()
+            release_pool()
     except Exception as e:
         print(f"personal-type check failed ({type(e).__name__} {getattr(e, 'code', '')})")
     try:
         stop = (extra.get("client_stop") or {}).get("table")
-        retry_pool([c["name"] for c in todo if c.get("source") != "osm"], [store.CONTACTS, store.REJECTS] + ([stop] if stop else []))
+        retry_pool([c["name"] for c in todo if c.get("source") != "osm"], [store.CONTACTS, store.REJECTS] + ([stop] if stop else []), minutes=8 if own else 30)
     except Exception as e:
         print(f"no-website backlog failed ({type(e).__name__} {getattr(e, 'code', '')})")
     failed = 0
