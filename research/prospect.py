@@ -575,8 +575,9 @@ def run_campaign(c, state, seen):
                 dropped += 1
                 continue
             a = it.get("registered_office_address", {})
-            if is_virtual(a):
-                continue
+            virtual = is_virtual(a)
+            if virtual and not str(c.get("niche", "")).startswith("web_"):
+                continue  # trades often register at an accountant's or virtual office: kept and marked, the daily task checks where they work
             client = str(c.get("niche", "")).startswith("client_")
             if client and re.search(r"\b(holdings?|bidco|topco|midco|gp|nominees?|trustees?|spv|general partner|funds?(?! (?:manag|advis|partner))|feeder|carry|carried interest|mortgages?|reit)\b", it.get("company_name", ""), re.I):
                 continue  # shells and fund vehicles, not firms with their own office and staff
@@ -601,7 +602,7 @@ def run_campaign(c, state, seen):
                 "employees": staff, "employees_source": f"https://find-and-update.company-information.service.gov.uk/company/{num}/filing-history" if staff else None,
                 "website": site, "website_how": site_how, "pages_ok": pages_ok,
                 "emails": emails, "mx_ok": mx,
-                "active_directors": directors[:6], "signals": signals(num, acc), **({"web_searched": f"{TODAY} {SEARCH_MARK}"} if not site and tf_ready() else {}),
+                "active_directors": directors[:6], "signals": signals(num, acc), **({"virtual_office": True} if virtual else {}), **({"web_searched": f"{TODAY} {SEARCH_MARK}"} if not site and tf_ready() else {}),
                 "status": "precheck_pass" if (site and emails and mx and not (site_how or "").endswith("check_owner")) else ("needs_email" if site else "needs_website"),
             })
     if str(c.get("niche", "")).startswith("web_"):
