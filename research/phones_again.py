@@ -3,7 +3,7 @@
 1. The firm's own site in a real browser: the finished page, its own contact, about and office pages, call and WhatsApp
    links, and the business details a site gives to search engines.
 2. Still nothing: one web search (registered name and town only) for a public listing that is clearly about this firm.
-One new row per firm either way; a blank one is marked so it is never looked at a third time. Never touches the firm itself.
+One new row per firm either way; a blank one is marked so it is not looked at again. Never touches the firm itself.
 This repo is public: numbers go to the private table only, logs show counts only."""
 import asyncio
 import collections
@@ -24,6 +24,8 @@ from finder import fetch, root_domain  # noqa: E402
 from site_check import settle  # noqa: E402
 
 MARK = "looked twice"
+DONE = "looked twice, v2"  # change it to give every blank firm one more look after this file has been improved
+why = collections.Counter()  # reasons only, for the public log
 MOST, WORKERS, SEARCHES = 200, 5, 60  # a run; firms over the search limit wait for the next one
 GONE = ("moved_to_client", "duplicate", "client", "rejected", "held_turned_down")
 WANT = re.compile(r"contact|about|office|location|find[ -]?us|where[ -]?we|get[ -]in[ -]touch|call|speak|branch", re.I)
@@ -64,18 +66,27 @@ async def read(ctx, url):
     try:
         r = await page.goto(url, timeout=35000, wait_until="domcontentloaded")
         if r and r.status >= 400:
+            why[f"site answered {r.status}"] += 1
             return None  # the site says no: leave it alone
         await settle(page)
         got = await page.evaluate(READ)
         got["url"] = page.url
         return got
-    except Exception:
+    except Exception as e:
+        why[f"page failed: {type(e).__name__}"] += 1
         return None
     finally:
         await page.close()
 
 
-async def own_site(browser, site):
+def same_firm(old, new, email, number, text):
+    """A site that sends visitors on to another address is still the firm's when that address has the same name, is the one its
+    email uses, or shows its company number."""
+    return (old == new or old.split(".")[0] == new.split(".")[0] or new == root_domain((email or "").split("@")[-1])
+            or bool(number and re.search(rf"(?<!\d){re.escape(number)}(?!\d)", text)))
+
+
+async def own_site(browser, site, email="", number=""):
     """(number, page, opened?)"""
     site = site if "://" in site else "https://" + site
     ctx = await browser.new_context(viewport={"width": 1366, "height": 900}, locale="en-GB", ignore_https_errors=True)
@@ -84,7 +95,8 @@ async def own_site(browser, site):
         if not home:
             return None, None, False
         root = root_domain(urllib.parse.urlparse(home["url"]).netloc)
-        if root != root_domain(urllib.parse.urlparse(site).netloc):
+        if not same_firm(root_domain(urllib.parse.urlparse(site).netloc), root, email, number, home["text"]):
+            why["sent on to another site"] += 1
             return None, None, False  # sent on to somebody else's site
         points, where = collections.Counter(), {}
 
@@ -140,18 +152,23 @@ def listing(firm):
         return None, None, True
     people = [x.get("name", "") for x in prospect.ch(f"/company/{num}/officers", {"items_per_page": 50}).get("items", [])]
     if not prospect.may_search(c["company_name"], people):
-        return None, None, True  # its name is a person's name: never searched
+        why["not searched: named after a person"] += 1
+        return None, None, True
     if not prospect.tf_ready():
         return None, None, False
     fails = prospect._tf_fail[0]
     urls = prospect.search_api(prospect.safe_query(c["company_name"], (c.get("registered_office_address") or {}).get("locality") or ""))
     if prospect._tf_fail[0] > fails:
         return None, None, False
+    why["searches"] += 1
+    why["searches with a result"] += bool(urls)
     for u in urls[:5]:
         at = urllib.parse.urlparse(u)
         if root_domain(at.netloc) == root:
+            why["result is their own site"] += 1
             continue
         page = fetch(u)
+        why["listing pages read" if page else "listing pages that refused"] += 1
         if page:
             front = fetch(f"{at.scheme}://{at.netloc}")
             d = on_listing(page, front, c["company_name"], num, root) if front else None  # without its front page we can't tell whose number it is
@@ -169,7 +186,7 @@ async def run(firms, count):
 
     def save(r, d, source):
         store.insert(phones.PHONES, [{"email": r["email"].lower(), "company": r.get("company") or "", "company_number": r.get("company_number") or "", "niche": r.get("niche") or "",
-                                      "phone": phones.pretty(d) if d else "", "source": source or MARK, "found_on": today, "status": "found" if d else "none"}])
+                                      "phone": phones.pretty(d) if d else "", "source": source or DONE, "found_on": today, "status": "found" if d else "none"}])
 
     async with async_playwright() as p:
         browser = await p.chromium.launch()
@@ -180,7 +197,7 @@ async def run(firms, count):
                 d = where = None
                 opened = False
                 try:
-                    d, where, opened = await asyncio.wait_for(own_site(browser, r["website"]), 200)
+                    d, where, opened = await asyncio.wait_for(own_site(browser, r["website"], r["email"], str(r.get("company_number") or "")), 200)
                 except Exception:
                     pass
                 count["site opened" if opened else "site not opened"] += 1
@@ -208,7 +225,7 @@ def blanks():
     new = {}
     for r in sorted(store.rows(phones.PHONES), key=lambda r: r["id"]):
         new[(r.get("email") or "").lower()] = r
-    todo = {k for k, r in new.items() if r.get("status") == "none" and r.get("source") != MARK}
+    todo = {k for k, r in new.items() if r.get("status") == "none" and r.get("source") != DONE}
     firms = {}
     for r in store.rows(store.CONTACTS):
         k = (r.get("email") or "").lower()
@@ -225,6 +242,7 @@ def main():
     if firms:
         asyncio.run(run(firms[:MOST], count))
         print("second look: " + ", ".join(f"{v} {k}" for k, v in count.items() if v))
+        print("why: " + ", ".join(f"{v} {k}" for k, v in why.most_common()))
     return 0
 
 
