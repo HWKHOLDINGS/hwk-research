@@ -170,6 +170,62 @@ def hold_personal():
     print(f"personal-type addresses with no clear match: {held} contacts held, {older} from before the rule left as they are")
 
 
+SHARED = {"facebook.com", "instagram.com", "linkedin.com", "checkatrade.com", "yell.com", "trustatrader.com", "mybuilder.com", "bark.com", "ratedpeople.com",
+          "trustedtraders.which.co.uk", "which.co.uk", "thegazette.co.uk", "google.com", "wixsite.com", "business.site"}
+FOUND_SINCE = re.compile(r"no published email|no website found|size unknown|no fact found|or email found|email not seen|email hidden", re.I)  # missing then, can be found later
+
+
+def _name(s):
+    return re.sub(r"\b(ltd|limited|llp|uk|the)\b|[^a-z0-9]", "", (s or "").lower())
+
+
+def _num(s):
+    return re.sub(r"\W", "", s or "").upper().lstrip("0")
+
+
+def _site(s):
+    host = re.sub(r"^(https?://)?(www\.)?", "", (s or "").strip().lower()).split("/")[0]
+    return "" if not host or host in SHARED or root_domain(host) in SHARED or personal("x@" + host) else host
+
+
+def turned_down(contact, rejects):
+    """The turned-down row that still counts against a firm added later, or None (Chris, 31 Dec 2026: turned down means turned down).
+    A row that only said something was missing (email, website, size, fact) does not count: it can be found since."""
+    for r in rejects:
+        same = (_num(contact.get("company_number")) and _num(contact.get("company_number")) == _num(r.get("company_number"))) \
+            or (_site(contact.get("website")) and _site(contact.get("website")) == _site(r.get("domain"))) \
+            or (_name(contact.get("company")) and _name(contact.get("company")) == _name(r.get("firm")))
+        if not same or str(r.get("campaign") or "").startswith("client_"):
+            continue
+        reason = str(r.get("reason") or "")
+        first = re.split(r"[;(]", reason)[0]
+        if FOUND_SINCE.search(first) and "serviced office" not in reason:
+            continue
+        until = str(r.get("recheck_after") or "")[:10]
+        if str(r.get("createdAt") or "") < str(contact.get("createdAt") or "") and (not until or until > str(contact.get("createdAt"))[:10]):
+            return r
+    return None
+
+
+def hold_turned_down():
+    """No firm that was turned down comes back by another route: not-yet-emailed contacts added from the start date on are held, with their waiting email."""
+    import store
+    since, held, rejects = "2027-01-01", 0, store.rows(store.REJECTS)
+    for status in ("queued", "needs_review", "parked_niche"):
+        for c in store.rows(store.CONTACTS, ("status", "eq", status)):
+            if str(c.get("createdAt") or "") < since or c.get("sent_at") or c.get("niche") == "test":
+                continue
+            r = turned_down(c, rejects)
+            if not r:
+                continue
+            store.update(store.CONTACTS, [("id", "eq", c["id"])], {"status": "held_turned_down"})
+            store.update(store.EMAILS, [("email", "eq", c["email"]), ("state", "eq", "approved")], {"state": "held"})
+            store.insert(store.LOG, [{"ts": store.now(), "event": "held_turned_down", "email": "", "niche": c.get("niche") or "",
+                                      "detail": f"contact {c['id']} | {c.get('company')} | turned down before: {str(r.get('reason'))[:120]}"}])
+            held += 1
+    print(f"turned-down firms added again: {held} held")
+
+
 def check_mail(store, reqs, mx_ok):
     """Mail checks asked for by a research task (queue "mx", website = the email's domain): does the domain take mail?
     No answer from the lookup = left waiting for the next run, never guessed."""
@@ -195,6 +251,7 @@ def main():
     if not store.ready():
         return 1
     hold_personal()
+    hold_turned_down()
     waiting = store.rows(store.REQS, ("pushed_at", "isEmpty", None))
     from prospect import mx_ok
     check_mail(store, [q for q in waiting if q.get("queue") == "mx"], mx_ok)
