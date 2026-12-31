@@ -170,13 +170,35 @@ def hold_personal():
     print(f"personal-type addresses with no clear match: {held} contacts held, {older} from before the rule left as they are")
 
 
+def check_mail(store, reqs, mx_ok):
+    """Mail checks asked for by a research task (queue "mx", website = the email's domain): does the domain take mail?
+    No answer from the lookup = left waiting for the next run, never guessed."""
+    count = {"mx_ok": 0, "no_mx": 0, "waiting": 0}
+    for q in reqs:
+        ok = mx_ok((q.get("website") or "").strip().lower())
+        if ok is None:
+            count["waiting"] += 1
+            continue
+        status = "mx_ok" if ok else "no_mx"
+        count[status] += 1
+        store.insert(store.POOL, [{
+            "campaign": "finder_mx", "run_on": time.strftime("%Y-%m-%d", time.gmtime()), "firm_key": str(q.get("held_id") or ""),
+            "company": q.get("firm") or "", "status": status,
+            "data": json.dumps({"held_id": q.get("held_id"), "domain": q.get("website"), "mx_ok": ok}), "imported_at": store.now()}])
+        store.update(store.REQS, [("id", "eq", q["id"])], {"pushed_at": store.now()})
+    print("mail checks: " + ", ".join(f"{v} {k}" for k, v in count.items()))
+
+
 def main():
     sys.path.insert(0, str(HERE))
     import store
     if not store.ready():
         return 1
     hold_personal()
-    reqs = store.rows(store.REQS, ("pushed_at", "isEmpty", None))
+    waiting = store.rows(store.REQS, ("pushed_at", "isEmpty", None))
+    from prospect import mx_ok
+    check_mail(store, [q for q in waiting if q.get("queue") == "mx"], mx_ok)
+    reqs = [q for q in waiting if q.get("queue") != "mx"]
     hits = 0
     for q in reqs[:MAX_FIRMS]:
         r = research(q)

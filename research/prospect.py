@@ -104,7 +104,10 @@ def mx_ok(domain):
     try:
         with urllib.request.urlopen(f"https://dns.google/resolve?name={urllib.parse.quote(domain)}&type=MX", timeout=10) as r:
             d = json.loads(r.read())
-        return any(a.get("type") == 15 for a in d.get("Answer", []))
+        if d.get("Status") not in (0, 3):  # the lookup itself failed: not known
+            return None
+        # A lone "." as the mail server means the domain takes no mail.
+        return any(a.get("type") == 15 and a.get("data", "").split()[-1:] != ["."] for a in d.get("Answer", []))
     except Exception:
         return None
 
