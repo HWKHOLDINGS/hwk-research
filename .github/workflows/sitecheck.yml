@@ -1,5 +1,7 @@
 name: Website check
 on:
+  schedule:
+    - cron: "25 7,8,9,14,15,17 * * *"
   workflow_dispatch:
     inputs:
       sent:
@@ -10,6 +12,7 @@ on:
         default: ""
 permissions:
   contents: read
+  actions: write
 concurrency:
   group: sitecheck
   cancel-in-progress: false
@@ -24,6 +27,22 @@ jobs:
           python-version: "3.12"
       - run: pip install -q playwright && playwright install --with-deps chromium > /dev/null 2>&1
       - run: python3 research/site_check.py
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+      - name: Keep the schedule on (GitHub pauses it in public repos after 60 quiet days)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sitecheck.yml/enable"
+  dashboard:
+    needs: [check]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 research/alert.py "Website check" "${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}"
         env:
           N8N_URL: ${{ secrets.N8N_URL }}
           N8N_API_KEY: ${{ secrets.N8N_API_KEY }}

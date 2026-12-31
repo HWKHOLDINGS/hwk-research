@@ -119,6 +119,90 @@ async def check(browser, devices, url):
     return out
 
 
+SPLIT = re.compile(r"^(.*?(?:aren't on a site that wins you quotes|deserves? a site that wins you quotes)\.) (.+)$", re.S)
+NO_SITE = re.compile(r"only finds a listing|couldn't find a website")
+FORM = "There's no quote form on the home page."
+TEL = "The phone number isn't tap-to-call."
+
+
+def quote_form(d):
+    real = [[x for x in f if not re.search(r"search|captcha|checkbox|bot-field|^s$|^q$", x, re.I)] for f in d.get("forms") or []]
+    return any(real) or (d.get("loose") or 0) >= 1 or any(re.search(r"captcha|schedul|calendly|booking|form|tally|jotform|filesusr|survey", x, re.I) for x in d.get("frames") or [])
+
+
+def seen_faults(got, text):
+    """The plain faults this browser visit proves by itself, strongest first."""
+    D, M = got.get("desk") or {}, got.get("mob") or {}
+    if not D or not M or "error" in D or "error" in M or D.get("status", 0) >= 400 or M.get("status", 0) >= 400 or len(text) < 400:
+        return []
+    out, lines = [], [x for x in text.split("\n") if re.search(r"©|copyright", x, re.I)]
+    years = [int(y) for x in lines for y in re.findall(r"\b((?:19|20)\d\d)\b", x)]
+    if years and 1995 < max(years) <= time.gmtime().tm_year - 3:
+        out.append(f"The footer still says {max(years)}.")
+    if D.get("phones") and not D.get("tel") and not M.get("tel"):
+        out.append(TEL)
+    if not quote_form(D) and not quote_form(M):
+        out.append(FORM)
+    return out
+
+
+def proven(claim, got, text):
+    """True only when every part of the sentence is one of the known faults and this browser visit shows it."""
+    faults, rest, D, M = seen_faults(got, text), claim, got.get("desk") or {}, got.get("mob") or {}
+    if not faults and not text:
+        return False
+    flat = re.sub(r"\s+", " ", text).lower()
+    tests = [
+        (r"(?:the|your)?\s*(?:site(?:'s)? )?footer (?:on your site )?(?:still )?says (?:copyright )?((?:19|20)\d\d)", lambda m: f"The footer still says {m[1]}." in faults),
+        (r"(?:the|your)?\s*phone numbers? (?:isn't|aren't) tap-to-call(?: on a phone)?", lambda m: TEL in faults),
+        (r"(?:there's|there is|your home page has|the home page has) no quote form(?: on (?:the|your) home page)?", lambda m: FORM in faults),
+        (r"the ([^.]{2,40}?) (?:link|button)(?: on your home page)? goes to a page that doesn't exist", lambda m: any(m[1].lower() in str(b[0]).lower() for b in D.get("bad_links") or [])),
+        (r"(?:the|your) home page (?:still )?shows the words '([^']{4,60})'", lambda m: m[1].lower() in flat),
+        (r"(?:the|your) site isn't set up for phones", lambda m: bool(M) and "error" not in M and not M.get("meta")),
+    ]
+    found = 0
+    for pat, ok in tests:
+        m = re.search(pat, rest, re.I)
+        if m:
+            if not ok(m):
+                return False
+            found += 1
+            rest = rest.replace(m[0], " ", 1)
+    return found > 0 and not re.sub(r"\b(?:and|the|your)\b|[^a-z0-9]", "", rest.lower())
+
+
+def judge(body, got, text, status):
+    """What to do with a waiting first email: (state, body, fault). Only the fault sentence is ever changed."""
+    p = body.split("\n\n")
+    if len(p) > 1 and NO_SITE.search(p[1]):
+        return "approved", body, ""
+    m = SPLIT.match(p[1]) if len(p) > 1 else None
+    if not m or status != "read":
+        return "held", body, ""
+    if proven(m[2], got, text):
+        return "approved", body, m[2]
+    better = seen_faults(got, text)
+    if not better:
+        return "held", body, ""
+    p[1] = m[1] + " " + better[0]
+    return "approved", "\n\n".join(p), better[0]
+
+
+def settle_email(store, key, got, text, status):
+    """New website emails wait in state "checking"; this visit approves, corrects or holds them. Emails already approved are only corrected or held."""
+    for r in store.rows(store.EMAILS, ("id", "eq", int(key[6:]))):
+        if r.get("state") not in ("checking", "approved") or r.get("sent_at"):
+            return
+        state, body, fault = judge(r["body"], got, text, status)
+        store.update(store.EMAILS, [("id", "eq", r["id"]), ("state", "eq", r["state"])], {"state": state, "body": body})
+        day = time.strftime("%-d %b %Y", time.gmtime())
+        if fault:
+            store.update(store.CONTACTS, [("email", "eq", r["email"]), ("niche", "eq", r["niche"])], {"why_buy": f"Seen in a browser, {day}: {fault}"})
+        what = "held, no fault could be confirmed" if state == "held" else "fault corrected" if body != r["body"] else "ok"
+        store.insert(store.LOG, [{"ts": store.now(), "event": "browser_check", "email": "", "niche": r["niche"], "detail": f"hwk_emails {r['id']} | {what}"}])
+        return what
+
+
 def targets(store, sent_too):
     """Website first emails waiting (or, for an audit, already sent) that have no check yet."""
     have = {r["firm_key"] for r in store.rows(store.POOL, ("campaign", "eq", CAMPAIGN))}
@@ -126,7 +210,7 @@ def targets(store, sent_too):
     for r in store.rows(store.CONTACTS, ("niche", "like", "web_%")):
         site[(r.get("email") or "").lower()] = (r.get("website") or "").strip()
     out = []
-    for state in ["approved"] + (["sent"] if sent_too else []):
+    for state in ["checking", "approved"] + (["sent"] if sent_too else []):
         for r in store.rows(store.EMAILS, ("state", "eq", state), ("stage", "eq", 1), ("niche", "like", "web_%")):
             s = site.get((r.get("email") or "").lower(), "")
             if f"email-{r['id']}" not in have:
@@ -160,12 +244,14 @@ async def run(store, jobs):
                 rows = [("facts", json.dumps(got, separators=(",", ":"))[:9000])] + [(f"text{i // PART + 1}", text[i:i + PART]) for i in range(0, min(len(text), PART * 3), PART)]
                 if hidden:
                     rows.append(("hidden", hidden[:PART]))
+                what = settle_email(store, key, got, text, status)
+                count[what] = count.get(what, 0) + 1 if what else 0
                 stamp = store.now()
                 store.insert(store.POOL, [{"campaign": CAMPAIGN, "run_on": time.strftime("%Y-%m-%d", time.gmtime()), "firm_key": key, "company": part, "status": status,
                                            "data": data, "imported_at": stamp} for part, data in rows])
         await asyncio.gather(*[work() for _ in range(WORKERS)])
         await browser.close()
-    print("websites opened: " + ", ".join(f"{v} {k}" for k, v in count.items()))
+    print("websites opened: " + ", ".join(f"{v} {k}" for k, v in count.items() if k))
 
 
 def main():
