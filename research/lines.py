@@ -157,7 +157,7 @@ def apply(store, book):
     lock, log = clients(store), store.rows(store.LOG, ("event", "eq", "line_fixed"))
     done = {int(m[1]) for r in store.rows(store.LOG, ("event", "eq", "line_checked")) if (m := re.match(r"line_fixed (\d+) ", r["detail"] or ""))}
     held = {}
-    for r in store.rows(store.LOG, ("event", "eq", "draft_skipped")) + store.rows(store.LOG, ("event", "eq", "line_failed")):
+    for r in store.rows(store.LOG, ("event", "eq", "draft_skipped")) + store.rows(store.LOG, ("event", "eq", "line_rewrite")):
         held.setdefault((r.get("email") or "").lower(), []).append(r)
     ours = {(c.get("email") or "").lower(): c for st in ("needs_review", "parked_niche") for c in store.rows(store.CONTACTS, ("status", "eq", st)) if not c.get("stage")}
     theirs = {(n, (c.get("email") or "").lower()): c for n, t in lock.items() for c in store.rows(t) if unsent(c)}
@@ -375,14 +375,14 @@ def gate(store, book, limit=260):
         asyncio.run(each(todo[:limit], work))
     book.save()
     # every line that failed is on the list for rewriting once, even after an interrupted run
-    known = {(r.get("email") or "").lower() for e in ("draft_skipped", "line_failed") for r in store.rows(store.LOG, ("event", "eq", e))}
+    known = {(r.get("email") or "").lower() for e in ("draft_skipped", "line_rewrite") for r in store.rows(store.LOG, ("event", "eq", e))}
     stopped = []
     for _, niche, c in looked:
         got, key = book.get(niche, c), (c.get("email") or "").lower()
         if got in ("", "ok") or niche == "hwk" and got == "unread" or key in known or f"{niche}:{c['id']}" in offered:
             continue
         # HWK's daily drafts compare each line with its page themselves, so there only a dated line is stopped outright
-        stopped.append({"ts": store.now(), "event": "draft_skipped" if niche == "hwk" and got == "ages" else "line_failed", "email": c["email"], "niche": c["niche"] if niche == "hwk" else niche,
+        stopped.append({"ts": store.now(), "event": "draft_skipped" if niche == "hwk" and got == "ages" else "line_rewrite", "email": c["email"], "niche": c["niche"] if niche == "hwk" else niche,
                         "detail": f"{c['company']} | " + {"ages": "line goes out of date", "unread": "page could not be read", "fail": "line not fully on the page"}[got]})
     for i in range(0, len(stopped), 50):
         store.insert(store.LOG, stopped[i:i + 50])
@@ -401,12 +401,33 @@ def gate(store, book, limit=260):
     print(f"approved client firms: {marks['yes']} can be emailed, {marks['held']} held until the line is right")
 
 
+def config_edits(store):
+    done = {r["detail"] for r in store.rows(store.LOG, ("event", "eq", "config_edit_done"))}
+    for r in sorted(store.rows(store.LOG, ("event", "eq", "config_edit")), key=lambda r: r["id"]):
+        if str(r["id"]) in done:
+            continue
+        d = json.loads(r["detail"])
+        value = max(store.rows("5MdXfvZBPe8RPc7J", ("key", "eq", d["key"])), key=lambda x: x["id"])["value"]
+        for find, put in d["edits"]:
+            if value.count(find) != 1:
+                raise SystemExit("a settings edit did not match exactly once")
+            value = value.replace(find, put)
+        if value.startswith("["):
+            json.loads(value)
+        store.insert("5MdXfvZBPe8RPc7J", [{"key": d["key"], "value": value, "note": d["note"]}])
+        store.insert(store.LOG, [{"ts": store.now(), "event": "config_edit_done", "email": "", "niche": "ops", "detail": str(r["id"])}])
+        print("settings edit saved")
+
+
 def main():
     import store
     if not store.ready():
         return 1
     if store.run_input("collect") == "yes":
         collect(store)
+    store.update(store.LOG, [("event", "eq", "line_failed")], {"event": "line_rewrite"})  # one-off
+    store.update(store.LOG, [("event", "eq", "line_failed_fixed")], {"event": "line_rewrite_fixed"})  # one-off
+    config_edits(store)  # one-off
     book = Book(store)
     reviewed(store, book)
     book.save()
