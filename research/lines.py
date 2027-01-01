@@ -176,27 +176,10 @@ def apply(store):
     print(f"rewritten lines: {len(jobs)} waiting, " + ", ".join(f"{v} {k}" for k, v in count.items()))
 
 
-def edit_rules(store):
-    """One-off: the newest private edit is made to the newest shared rules, as a new row."""
-    config = "5MdXfvZBPe8RPc7J"
-    d = json.loads(max(store.rows(store.LOG, ("event", "eq", "task_step_edit")), key=lambda r: r["id"])["detail"])
-    now = max(store.rows(config, ("key", "eq", "task_step")), key=lambda r: r["id"])
-    text = now["value"]
-    for e in d["edits"]:
-        if text.count(e["find"]) != 1:
-            print("rules not changed: a place to edit was not found once")
-            return
-        text = text.replace(e["find"], e["put"])
-    store.insert(config, [{"key": "task_step", "value": text, "note": d["note"]}])
-    print(f"rules changed: {len(now['value'])} to {len(text)} characters")
-
-
 def main():
     import store
     if not store.ready():
         return 1
-    if store.run_input("edit") == "yes":
-        edit_rules(store)
     if store.run_input("collect") == "yes":
         collect(store)
     apply(store)
