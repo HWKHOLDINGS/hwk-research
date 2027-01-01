@@ -535,6 +535,27 @@ def sweep_pool():
 BACK = 100  # each run starts this many places back: firms already done are skipped at once, any missed by an error are picked up
 
 
+def list_page(q, totals):
+    """One page of the company search. Companies House answers 500, not an empty page, when asked for the page after the last
+    one, so the total is checked first: past the end is an empty page, anything else is a real error."""
+    which = q.get("company_name_includes") or q.get("sic_codes")
+    if which in totals and q["start_index"] >= totals[which]:
+        return {}
+    try:
+        res = ch("/advanced-search/companies", q)
+    except urllib.error.HTTPError as e:
+        if e.code < 500 or not q["start_index"]:
+            raise
+        total = ch("/advanced-search/companies", {**q, "start_index": 0, "size": 1}).get("hits")
+        if total is None or q["start_index"] < int(total):
+            raise
+        print(f"end of a list reached at {q['start_index']} of {total}")
+        return {}
+    if res.get("hits") is not None:
+        totals[which] = int(res["hits"])
+    return res
+
+
 def look_up(c, it, num, virtual, client):
     """One firm's details from Companies House and its own site, or None when it does not fit."""
     a = it.get("registered_office_address", {})
@@ -570,7 +591,7 @@ def run_campaign(c, state, seen):
     limit = int(c.get("max_per_day", 50))
     cutoff = (TODAY - dt.timedelta(days=366)).isoformat()
     kept, checked, pages, dropped = [], 0, 0, 0
-    errors, in_a_row, last = 0, 0, None
+    errors, in_a_row, last, totals = 0, 0, None, {}
     names = list(c.get("name_words") or NAME_SEARCH.get(c.get("niche"), []))
     marks = st.setdefault("names", {}) if names else {}
     if names:
@@ -587,7 +608,7 @@ def run_campaign(c, state, seen):
         if c.get("locations"):  # no locations = UK-wide
             q["location"] = ",".join(c["locations"])
         try:
-            res = ch("/advanced-search/companies", q)
+            res = list_page(q, totals)
         except Exception as e:
             errors, last = errors + 1, e
             break  # save what this run already has
