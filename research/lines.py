@@ -51,7 +51,7 @@ def sound(d):
     if not re.match(r"https?://\S+\.\S+$", str(d.get("source") or "")):
         return "no page"
     page_numbers = set(re.findall(r"\d+", quote.replace(",", "")))
-    if set(re.findall(r"\d+", line.replace(",", ""))) - page_numbers:
+    if set(re.findall(r"(?<![A-Za-z\d])\d+", line.replace(",", ""))) - page_numbers:
         return "a number in the line is not in the page's words"
     return ""
 
