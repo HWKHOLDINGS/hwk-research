@@ -145,6 +145,8 @@ gardening gardeners building builders build construction contractors contracting
 maintenance solutions group home homes uk co company limited ltd llp media films film productions production pictures tv studio
 studios consulting consultancy consultants partners associates management recruitment it systems technology tech accountants
 accounting""".split())
+FIRE_WORDS = set("fire security secure alarm alarms protection protect safety cctv electrical electronic electronics detection surveillance access control integrated extinguisher extinguishers sprinkler sprinklers data".split())
+GENERIC |= FIRE_WORDS  # without these, a directory such as "fire data" looked like every fire firm's own site (1 Jan 2027)
 
 
 def core_words(name):
@@ -160,7 +162,7 @@ def find_site(name, number, town="", directors=()):
     num = number.lstrip("0")
     words = core_words(name)
     phrase = " ".join(words)
-    distinctive = [w for w in words if w not in GENERIC and len(w) > 2]
+    distinctive = [w for w in words if w not in GENERIC and len(w) > (1 if FIRE_WORDS & set(words) else 2)]  # many fire firms are two initials and a trade word
     for dom in slug_candidates(name):
         for url in (f"https://www.{dom}", f"https://{dom}"):
             page = fetch(url)
@@ -226,7 +228,7 @@ DIRECTORIES = ("checkatrade", "yell.", "trustatrader", "mybuilder", "ratedpeople
                "checkcompany", "checkfree", "companiesintheuk", "bizdb", "duedil", "bloomberg", "kompass", "b2bhint", "companywall",
                "vat-search", "lawsociety", "sra.org", "legal500", "chambers.com", "reviewsolicitors", "clutch.co", "icaew", "accaglobal",
                "imdb.", "mandy.com", "fca.org", "unbiased.co", "vouchedfor", "nextdoor", "gowork", "amazon.", "ebay.", "reddit.",
-               ".ltds.uk", "//ltds.uk", "//www.solicitors.com", "//solicitors.com", "starofservice", "tracxn", "signalhire", "lusha.")
+               ".ltds.uk", "//ltds.uk", "firedata.uk", "securitydata.uk", "threebestrated", "//www.solicitors.com", "//solicitors.com", "starofservice", "tracxn", "signalhire", "lusha.")
 TINYFISH = os.environ.get("TINYFISH_API_KEY", "").strip()  # free: 30 searches a minute, 500 an hour (checked 26 Dec 2026)
 TF_HOUR, TF_GAP = 480, 2.1
 SEARCH_MAX = int(os.environ.get("SEARCH_RUN_MAX") or (700 if TINYFISH else 10))  # Tavily free plan: about 1,000 a month
@@ -344,7 +346,45 @@ def _search(query):
     except Exception as e:
         _search_used[0] += 1
         print(f"search failed: {type(e).__name__} {getattr(e, 'code', '')}")
-    return [u for u in urls if u and not any(d in u.lower() for d in DIRECTORIES)][:6]
+    return [u for u in urls if u and not any(d in u.lower() for d in DIRECTORIES) and root_domain(urllib.parse.urlparse(u).netloc) not in _shared][:6]
+
+
+PLAIN = {"solicitors", "solicitor", "law", "legal", "lawyers", "capital", "staffing", "care", "healthcare", "talent"}
+_shared = set()  # sites found to be on several different firms: directories this list does not know by name yet
+
+
+def own_marks(name):
+    words = core_words(name)
+    return [w for w in words if len(w) > 2 and w not in GENERIC | PLAIN] + ["".join(words)] + (["".join(w[0] for w in words)] if len(words) > 2 else [])
+
+
+def drop_directories(state):
+    """Takes back any site that cannot be the firm's own, so it is looked for again: a known directory, a site on 3 or more
+    different firms, or one matched by name only whose address holds nothing of the firm's name."""
+    _shared.update(state.get("_directories", []))
+    found, on = [], collections.defaultdict(set)
+    for status in ("needs_email", "precheck_pass"):
+        for r in store.rows(store.POOL, ("status", "eq", status)):
+            try:
+                d = json.loads(r.get("data") or "{}")
+            except ValueError:
+                continue
+            if d.get("website") and d.get("website_how") and d.get("company_number"):
+                root = root_domain(urllib.parse.urlparse(d["website"]).netloc)
+                found.append((r, d, root))
+                on[root].add(d["company_number"])
+    _shared.update(root for root, firms in on.items() if len(firms) >= 3)
+    state["_directories"] = sorted(_shared)
+    n = collections.Counter()
+    for r, d, root in found:
+        known = root in _shared or any(x in d["website"].lower() for x in DIRECTORIES)
+        fire = "fire" in r["campaign"]  # the name test was loose for this niche only
+        if known or (fire and d["website_how"] == "name_on_site" and not any(m in root.replace("-", "") for m in own_marks(d["company"]) + [w for w in core_words(d["company"]) if len(w) == 2 and root.startswith(w)])):
+            n["directory" if known else "name only"] += 1
+            d.update(website=None, website_how=None, emails=[], pages_ok=0, mx_ok=None, status="needs_website")
+            d.pop("web_searched", None)
+            store.update(store.POOL, [("id", "eq", r["id"])], {"status": "needs_website", "data": json.dumps(d, ensure_ascii=False)})
+    print(f"sites taken back: {n['directory']} directory pages, {n['name only']} that only shared a name; {len(_shared)} shared sites known")
 
 
 def search_site(name, number, town=""):
@@ -353,8 +393,7 @@ def search_site(name, number, town=""):
     words = core_words(name)
     phrase = " ".join(words)
     num = number.lstrip("0")
-    plain = GENERIC | {"solicitors", "solicitor", "law", "legal", "lawyers", "capital", "staffing", "care", "healthcare", "talent"}
-    marks = [w for w in words if len(w) > 2 and w not in plain] + ["".join(words)] + (["".join(w[0] for w in words)] if len(words) > 2 else [])
+    marks = own_marks(name)
     for u in search_api(safe_query(name, town)):
         base = urllib.parse.urlparse(u)
         root = root_domain(base.netloc)
@@ -919,8 +958,16 @@ def main():
     except Exception as e:
         print(f"personal-type check failed ({type(e).__name__} {getattr(e, 'code', '')})")
     try:
+        drop_directories(state)
+        store.save("state", "main", json.dumps(state))
+    except Exception as e:
+        print(f"directory check failed ({type(e).__name__} {getattr(e, 'code', '')})")
+    try:
         stop = (extra.get("client_stop") or {}).get("table")
-        retry_pool([c["name"] for c in todo if c.get("source") != "osm"], [store.CONTACTS, store.REJECTS] + ([stop] if stop else []), minutes=8 if own else 30)
+        again = [c["name"] for c in todo if c.get("source") != "osm"]
+        if "hwk_fire_names" in again and "hwk_fire_security" not in again:
+            again.append("hwk_fire_security")  # same niche, found by industry code
+        retry_pool(again, [store.CONTACTS, store.REJECTS] + ([stop] if stop else []), minutes=8 if own else 30)
     except Exception as e:
         print(f"no-website backlog failed ({type(e).__name__} {getattr(e, 'code', '')})")
     failed = 0
