@@ -69,8 +69,8 @@ def api(method, path, body=None, query=None):
                 raw = r.read()
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
-            # A write is repeated only when the server says it refused it (429), so rows are never doubled.
-            if attempt < 3 and (e.code == 429 or (method == "GET" and e.code >= 500)):
+            # A write is repeated only when the server says it refused it (429), so rows are never doubled. Setting the same values again does no harm.
+            if attempt < 3 and (e.code == 429 or (method in ("GET", "PATCH") and e.code >= 500)):
                 time.sleep(5 * (attempt + 1))
                 continue
             raise

@@ -258,7 +258,7 @@ def unsent(c):
 class Book:
     """What is known about each line, in the private table. A verdict counts only for the exact words it was given for."""
     def __init__(self, store):
-        self.store, self.rows = store, {}
+        self.store, self.rows, self.unsaved = store, {}, []
         for r in sorted(store.rows(store.POOL, ("campaign", "eq", "line_gate")), key=lambda r: r["id"]):
             self.rows[r["firm_key"]] = (r["status"], r["data"])
 
@@ -269,8 +269,20 @@ class Book:
     def put(self, niche, c, status, line=None):
         line = c.get("bespoke_line") or "" if line is None else line
         self.rows[f"{niche}:{c['id']}"] = (status, line)
-        self.store.insert(self.store.POOL, [{"campaign": "line_gate", "run_on": time.strftime("%Y-%m-%d", time.gmtime()), "firm_key": f"{niche}:{c['id']}", "company": c["company"],
-                                             "status": status, "data": line, "imported_at": self.store.now()}])
+        self.unsaved.append({"campaign": "line_gate", "run_on": time.strftime("%Y-%m-%d", time.gmtime()), "firm_key": f"{niche}:{c['id']}", "company": c["company"],
+                             "status": status, "data": line, "imported_at": self.store.now()})
+        if len(self.unsaved) >= 25:
+            self.save()
+
+    def save(self):
+        rows, self.unsaved = self.unsaved, []
+        for wait in (0, 20, 60):  # a row saved twice does no harm
+            time.sleep(wait)
+            try:
+                return self.store.insert(self.store.POOL, rows) if rows else None
+            except OSError:
+                pass
+        self.store.insert(self.store.POOL, rows)
 
 
 def reviewed(store, book):
@@ -325,12 +337,13 @@ def gate(store, book, limit=260):
     written = {(r.get("email") or "").lower() for r in store.rows(store.EMAILS, ("stage", "eq", 1))}
     todo = []
     for niche, table in lock.items():
-        todo += [(0 if c.get("client_check") == "approved" else 2, niche, c) for c in store.rows(table) if unsent(c) and not book.get(niche, c)]
+        todo += [(0 if c.get("client_check") == "approved" else 2, niche, c) for c in store.rows(table) if unsent(c)]
     for status in ("needs_review", "parked_niche"):
         todo += [(1 if status == "needs_review" else 3, "hwk", c) for c in store.rows(store.CONTACTS, ("status", "eq", status))
-                 if c.get("niche") in HWK and not c.get("stage") and (c.get("email") or "").lower() not in written and not book.get("hwk", c)]
-    todo = sorted(todo, key=lambda x: x[0])
-    count, stopped = {}, []
+                 if c.get("niche") in HWK and not c.get("stage") and (c.get("email") or "").lower() not in written]
+    looked = sorted(todo, key=lambda x: x[0])
+    todo = [x for x in looked if not book.get(x[1], x[2])]
+    count = {}
 
     async def work(ctx, job):
         _, niche, c = job
@@ -344,13 +357,21 @@ def gate(store, book, limit=260):
             got = "unread" if not readable(f) else "ok" if backing(line, c["company"], f["vis"])[0] >= 0.9 else "fail"
         count[got] = count.get(got, 0) + 1
         book.put(niche, c, got)
-        if got != "ok" and not (niche == "hwk" and got == "unread") and f"{niche}:{c['id']}" not in offered:
-            # HWK's daily drafts compare each line with its page themselves, so there only a dated line is stopped outright
-            stopped.append({"ts": store.now(), "event": "draft_skipped" if niche == "hwk" and got == "ages" else "line_failed", "email": c["email"], "niche": c["niche"] if niche == "hwk" else niche,
-                            "detail": f"{c['company']} | " + {"ages": "line goes out of date", "unread": "page could not be read", "fail": "line not fully on the page"}[got]})
     if todo:
         asyncio.run(each(todo[:limit], work))
-    store.insert(store.LOG, stopped)
+    book.save()
+    # every line that failed is on the list for rewriting once, even after an interrupted run
+    known = {(r.get("email") or "").lower() for e in ("draft_skipped", "line_failed") for r in store.rows(store.LOG, ("event", "eq", e))}
+    stopped = []
+    for _, niche, c in looked:
+        got, key = book.get(niche, c), (c.get("email") or "").lower()
+        if got in ("", "ok") or niche == "hwk" and got == "unread" or key in known or f"{niche}:{c['id']}" in offered:
+            continue
+        # HWK's daily drafts compare each line with its page themselves, so there only a dated line is stopped outright
+        stopped.append({"ts": store.now(), "event": "draft_skipped" if niche == "hwk" and got == "ages" else "line_failed", "email": c["email"], "niche": c["niche"] if niche == "hwk" else niche,
+                        "detail": f"{c['company']} | " + {"ages": "line goes out of date", "unread": "page could not be read", "fail": "line not fully on the page"}[got]})
+    for i in range(0, len(stopped), 50):
+        store.insert(store.LOG, stopped[i:i + 50])
     print(f"lines compared: {min(len(todo), limit)} of {len(todo)}; " + ", ".join(f"{v} {k}" for k, v in count.items()))
     marks = {"yes": 0, "held": 0}
     for niche, table in lock.items():
@@ -392,7 +413,9 @@ def main():
     config_edits(store)  # one-off
     book = Book(store)
     reviewed(store, book)
+    book.save()
     apply(store, book)
+    book.save()
     gate(store, book)
     return 0
 
