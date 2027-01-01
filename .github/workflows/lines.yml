@@ -1,0 +1,46 @@
+name: Opening lines
+on:
+  schedule:  # UTC: before the daily drafts, and after each HWK AI research run
+    - cron: "35 5 * * *"
+    - cron: "35 10,18 * * *"
+  workflow_dispatch:
+    inputs:
+      collect:
+        description: "yes = also read the pages of firms whose line was turned down"
+        default: ""
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: lines
+  cancel-in-progress: false
+jobs:
+  lines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q playwright && playwright install --with-deps chromium > /dev/null 2>&1
+      - run: python3 research/lines.py
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+      - name: Keep the schedule on (GitHub pauses it in public repos after 60 quiet days)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/lines.yml/enable"
+  dashboard:
+    needs: [lines]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 research/alert.py "Opening lines" "${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}"
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
