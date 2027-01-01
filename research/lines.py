@@ -206,7 +206,7 @@ def apply(store, book):
 STOP = set("that this with from have been their which about also more than into your they were will what when where over under after before through across including includes other some made make here there them then these those between while during being".split())
 MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
 AGES = re.compile(r"\b(this (week|month|year|spring|summer|autumn|winter|season|christmas|" + MONTHS + r")|next (week|month|year)|today|tomorrow|tonight|recent(ly)?|latest|upcoming|currently|now|festive|christmas|santa|panto|pantomime|new year'?s?|until|deadline|"
-                  r"is (running|hosting|staging|looking|seeking|recruiting|hiring|performing|touring|holding|advertising|opening|marking|celebrating|promoting|joining)|are (running|touring|hosting|blogging))\b|\b(in|on|from|since|by)( early| mid| late)?( \d{1,2})? (" + MONTHS + r")\b(?! (19|20)\d\d)", re.I)
+                  r"is (running|hosting|staging|looking|seeking|recruiting|hiring|performing|touring|holding|advertising|opening|marking|celebrating|promoting|joining)|are (running|touring|hosting|blogging|recruiting|hiring|seeking|looking|advertising))\b|\b(in|on|from|since|by)( early| mid| late)?( \d{1,2})? (" + MONTHS + r")\b(?! (19|20)\d\d)", re.I)
 
 
 def words(s):
@@ -243,6 +243,12 @@ def backing(line, firm, text, span=1):
         if share > best[0]:
             best = (round(share, 2), b[:600])
     return best
+
+
+def proven(line, firm, text):
+    """One short passage holds the whole claim, and it is not something the page only says will happen."""
+    share, passage = backing(line, firm, text)
+    return share >= 0.9 and len(passage) <= 400 and not (" will " in passage and " will " not in line)
 
 
 def clients(store):
@@ -291,6 +297,8 @@ def reviewed(store, book):
         d = json.loads(r["detail"])
         table = clients(store).get(r["niche"])
         for c in store.rows(table) if table and not d.get("done") else []:
+            if c["id"] in d.get("no", []):
+                book.put(r["niche"], c, "fail")
             if c["id"] in d["ids"] and not book.get(r["niche"], c):
                 book.put(r["niche"], c, "ok")
         if table and not d.get("done"):
@@ -333,7 +341,7 @@ def gate(store, book, limit=260):
     """Every line not yet used in an email is compared with its page. HWK: a line that fails is kept from the daily drafts
     and sent for rewriting. Clients: the sender needs send_ok, which only a proven line gets."""
     lock = clients(store)
-    offered = {f"{r['niche']}:{p[0]}" for r in store.rows(store.LOG, ("event", "eq", "line_proposed")) for p in json.loads(r["detail"])}
+    offered = {f"{r['niche']}:{p[0]}": p[1] for r in store.rows(store.LOG, ("event", "eq", "line_proposed")) for p in json.loads(r["detail"])}
     written = {(r.get("email") or "").lower() for r in store.rows(store.EMAILS, ("stage", "eq", 1))}
     todo = []
     for niche, table in lock.items():
@@ -354,7 +362,7 @@ def gate(store, book, limit=260):
             got = "ages"
         else:
             f = await look(ctx, c.get("bespoke_source") or "")
-            got = "unread" if not readable(f) else "ok" if backing(line, c["company"], f["vis"])[0] >= 0.9 else "fail"
+            got = "unread" if not readable(f) else "ok" if proven(line, c["company"], f["vis"]) else "fail"
         count[got] = count.get(got, 0) + 1
         book.put(niche, c, got)
     if todo:
@@ -378,30 +386,13 @@ def gate(store, book, limit=260):
         for c in store.rows(table):
             if not unsent(c):
                 continue
-            good = c.get("client_check") == "approved" and book.get(niche, c) == "ok"
+            better = offered.get(f"{niche}:{c['id']}", "")  # a correction is waiting: the old line never goes out
+            good = c.get("client_check") == "approved" and book.get(niche, c) == "ok" and better in ("", c.get("bespoke_line"))
             if (c.get("send_ok") or "") != ("yes" if good else ""):
                 store.update(table, [("id", "eq", c["id"])], {"send_ok": "yes" if good else ""})
             if c.get("client_check") == "approved":
                 marks["yes" if good else "held"] += 1
     print(f"approved client firms: {marks['yes']} can be emailed, {marks['held']} held until the line is right")
-
-
-def config_edits(store):
-    done = {r["detail"] for r in store.rows(store.LOG, ("event", "eq", "config_edit_done"))}
-    for r in sorted(store.rows(store.LOG, ("event", "eq", "config_edit")), key=lambda r: r["id"]):
-        if str(r["id"]) in done:
-            continue
-        d = json.loads(r["detail"])
-        value = max(store.rows("5MdXfvZBPe8RPc7J", ("key", "eq", d["key"])), key=lambda x: x["id"])["value"]
-        for find, put in d["edits"]:
-            if value.count(find) != 1:
-                raise SystemExit("a settings edit did not match exactly once")
-            value = value.replace(find, put)
-        if value.startswith("["):
-            json.loads(value)
-        store.insert("5MdXfvZBPe8RPc7J", [{"key": d["key"], "value": value, "note": d["note"]}])
-        store.insert(store.LOG, [{"ts": store.now(), "event": "config_edit_done", "email": "", "niche": "ops", "detail": str(r["id"])}])
-        print("settings edit saved")
 
 
 def main():
@@ -410,7 +401,6 @@ def main():
         return 1
     if store.run_input("collect") == "yes":
         collect(store)
-    config_edits(store)  # one-off
     book = Book(store)
     reviewed(store, book)
     book.save()
