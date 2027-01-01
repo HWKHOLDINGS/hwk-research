@@ -228,7 +228,7 @@ DIRECTORIES = ("checkatrade", "yell.", "trustatrader", "mybuilder", "ratedpeople
                "checkcompany", "checkfree", "companiesintheuk", "bizdb", "duedil", "bloomberg", "kompass", "b2bhint", "companywall",
                "vat-search", "lawsociety", "sra.org", "legal500", "chambers.com", "reviewsolicitors", "clutch.co", "icaew", "accaglobal",
                "imdb.", "mandy.com", "fca.org", "unbiased.co", "vouchedfor", "nextdoor", "gowork", "amazon.", "ebay.", "reddit.",
-               ".ltds.uk", "//ltds.uk", "firedata.uk", "securitydata.uk", "threebestrated", "//www.solicitors.com", "//solicitors.com", "starofservice", "tracxn", "signalhire", "lusha.")
+               ".ltds.uk", "//ltds.uk", "firedata.uk", "securitydata.uk", "threebestrated", "opencompanies.", "companyshark", "datalog.co.uk", "hadaa.app", "initask", "tavily.com", "smartsheet.", "alarmgrowth", "//www.solicitors.com", "//solicitors.com", "starofservice", "tracxn", "signalhire", "lusha.")
 TINYFISH = os.environ.get("TINYFISH_API_KEY", "").strip()  # free: 30 searches a minute, 500 an hour (checked 26 Dec 2026)
 TF_HOUR, TF_GAP = 480, 2.1
 SEARCH_MAX = int(os.environ.get("SEARCH_RUN_MAX") or (700 if TINYFISH else 10))  # Tavily free plan: about 1,000 a month
