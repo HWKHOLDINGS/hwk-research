@@ -8,9 +8,6 @@ on:
       collect:
         description: "yes = also read the pages of firms whose line was turned down"
         default: ""
-      audit:
-        description: "yes = only gather evidence for lines already approved"
-        default: ""
 permissions:
   contents: read
   actions: write
