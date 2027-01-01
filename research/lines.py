@@ -205,7 +205,7 @@ def apply(store, book):
 
 STOP = set("that this with from have been their which about also more than into your they were will what when where over under after before through across including includes other some made make here there them then these those between while during being".split())
 MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
-AGES = re.compile(r"\b(this (week|month|year|spring|summer|autumn|winter|season|christmas|" + MONTHS + r")|next (week|month|year)|today|tomorrow|tonight|recent(ly)?|latest|upcoming|currently|now|festive|christmas|santa|panto|pantomime|new year'?s?|until|deadline|"
+AGES = re.compile(r"\b(this (week|month|year|spring|summer|autumn|winter|season|christmas|" + MONTHS + r")|next (week|month|year)|today|tomorrow|tonight|recent(ly)?|latest|upcoming|currently|festive|christmas|santa|panto|pantomime|new year'?s?|until|deadline (of|is|for|on)|"
                   r"is (running|hosting|staging|looking|seeking|recruiting|hiring|performing|touring|holding|advertising|opening|marking|celebrating|promoting|joining)|are (running|touring|hosting|blogging|recruiting|hiring|seeking|looking|advertising))\b|\b(in|on|from|since|by)( early| mid| late)?( \d{1,2})? (" + MONTHS + r")\b(?! (19|20)\d\d)", re.I)
 
 
@@ -270,6 +270,8 @@ class Book:
 
     def get(self, niche, c):
         status, line = self.rows.get(f"{niche}:{c['id']}", ("", ""))
+        if status == "ages" and not AGES.search(line):  # the date rule has been loosened since
+            return ""
         return status if line == (c.get("bespoke_line") or "") else ""
 
     def put(self, niche, c, status, line=None):
@@ -352,6 +354,10 @@ def gate(store, book, limit=260):
     looked = sorted(todo, key=lambda x: x[0])
     todo = [x for x in looked if not book.get(x[1], x[2])]
     count = {}
+    for r in store.rows(store.LOG, ("event", "eq", "draft_skipped")):
+        c = next((c for _, n, c in looked if n == "hwk" and (c.get("email") or "").lower() == (r["email"] or "").lower()), None)
+        if c and (r["detail"] or "").endswith("| line goes out of date") and not AGES.search(c.get("bespoke_line") or ""):
+            store.update(store.LOG, [("id", "eq", r["id"])], {"event": "draft_skipped_fixed"})
 
     async def work(ctx, job):
         _, niche, c = job
