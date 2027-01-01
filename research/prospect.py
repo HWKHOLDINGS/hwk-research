@@ -51,7 +51,8 @@ def ch(path, params=None):
     url = CH + path + ("?" + urllib.parse.urlencode(params, doseq=True) if params else "")
     auth = base64.b64encode(f"{KEY}:".encode()).decode()
     req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
-    for attempt in range(3):
+    waits = (5, 20, 45)  # Companies House has short outages: give it about a minute before giving up
+    for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read())
@@ -61,12 +62,13 @@ def ch(path, params=None):
             if e.code == 429:
                 time.sleep(60)
                 continue
-            if attempt == 2:
+            if attempt == 3 or e.code < 500:
                 raise
+            time.sleep(waits[attempt])
         except Exception:
-            if attempt == 2:
+            if attempt == 3:
                 raise
-            time.sleep(3)
+            time.sleep(waits[attempt])
     return {}
 
 
@@ -530,16 +532,53 @@ def sweep_pool():
     print(f"pool: {n} firms marked not a trade")
 
 
+BACK = 100  # each run starts this many places back: firms already done are skipped at once, any missed by an error are picked up
+
+
+def look_up(c, it, num, virtual, client):
+    """One firm's details from Companies House and its own site, or None when it does not fit."""
+    a = it.get("registered_office_address", {})
+    prof = ch(f"/company/{num}")
+    acc = (prof.get("accounts", {}).get("last_accounts", {}) or {}).get("type", "")
+    if acc in ("dormant", "null") or acc in c.get("skip_accounts", []) or (client and acc in ("audit-exemption-subsidiary", "group")):
+        return None  # skip_accounts: account types filed by firms too small for this campaign
+    off = ch(f"/company/{num}/officers", {"items_per_page": 35})
+    directors = [o.get("name") for o in off.get("items", []) if not o.get("resigned_on") and o.get("officer_role") in ("director", "llp-designated-member", "llp-member")]
+    if len(directors) < c.get("min_directors", 2 if client else 0):
+        return None  # client audiences start at about 10 staff: one-director companies almost never fit
+    staff = employees(num) if not str(c.get("niche", "")).startswith("web_") else None
+    lo, hi = c.get("staff_range", (0, 10 ** 9))
+    if staff and not lo <= staff <= hi:
+        return None  # filed accounts show a size this campaign does not want (0 or blank proves nothing)
+    site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip(), directors)
+    emails, pages_ok, mx = site_details(site, it.get("company_name", "")) if site else ([], 0, None)
+    return {
+        "company": it.get("company_name"), "company_number": num, "legal_form": it.get("company_type"),
+        "incorporated": it.get("date_of_creation"), "sic_codes": it.get("sic_codes", []),
+        "registered_office": addr_text(a), "accounts_type": acc,
+        "employees": staff, "employees_source": f"https://find-and-update.company-information.service.gov.uk/company/{num}/filing-history" if staff else None,
+        "website": site, "website_how": site_how, "pages_ok": pages_ok,
+        "emails": emails, "mx_ok": mx,
+        "active_directors": directors[:6], "signals": signals(num, acc), **({"virtual_office": True} if virtual else {}), **({"web_searched": f"{TODAY} {SEARCH_MARK}"} if not site and tf_ready() else {}),
+        "status": "precheck_pass" if (site and emails and mx and not (site_how or "").endswith("check_owner")) else ("needs_email" if site else "needs_website"),
+    }
+
+
 def run_campaign(c, state, seen):
     name = c["name"]
     st = state.setdefault(name, {"start_index": 0})
     limit = int(c.get("max_per_day", 50))
     cutoff = (TODAY - dt.timedelta(days=366)).isoformat()
     kept, checked, pages, dropped = [], 0, 0, 0
+    errors, in_a_row, last = 0, 0, None
     names = list(c.get("name_words") or NAME_SEARCH.get(c.get("niche"), []))
     marks = st.setdefault("names", {}) if names else {}
+    if names:
+        marks[names[0]] = max(0, marks.get(names[0], 0) - BACK)
+    else:
+        st["start_index"] = max(0, st.get("start_index", 0) - BACK)
     t_end = min(time.time() + 60 * int(c.get("minutes", 18)), c.get("_deadline", float("inf")))  # per-campaign budget, capped by its share of the run
-    while len(kept) < limit and pages < 8 and time.time() < t_end:
+    while len(kept) < limit and pages < 9 and time.time() < t_end and in_a_row < 5:
         q = {"company_status": "active", "incorporated_to": cutoff, "size": 100}
         if names:
             q.update(company_name_includes=names[0], start_index=marks.get(names[0], 0))
@@ -547,7 +586,11 @@ def run_campaign(c, state, seen):
             q.update(sic_codes=",".join(c["sic_codes"]), start_index=st["start_index"])
         if c.get("locations"):  # no locations = UK-wide
             q["location"] = ",".join(c["locations"])
-        res = ch("/advanced-search/companies", q)
+        try:
+            res = ch("/advanced-search/companies", q)
+        except Exception as e:
+            errors, last = errors + 1, e
+            break  # save what this run already has
         items = res.get("items", [])
         pages += 1
         if not items and names:  # this word is finished: start it again another day and move to the next
@@ -584,36 +627,27 @@ def run_campaign(c, state, seen):
             client = str(c.get("niche", "")).startswith("client_")
             if client and re.search(r"\b(holdings?|bidco|topco|midco|gp|nominees?|trustees?|spv|general partner|funds?(?! (?:manag|advis|partner))|feeder|carry|carried interest|mortgages?|reit)\b", it.get("company_name", ""), re.I):
                 continue  # shells and fund vehicles, not firms with their own office and staff
-            prof = ch(f"/company/{num}")
-            acc = (prof.get("accounts", {}).get("last_accounts", {}) or {}).get("type", "")
-            if acc in ("dormant", "null") or acc in c.get("skip_accounts", []) or (client and acc in ("audit-exemption-subsidiary", "group")):
-                continue  # skip_accounts: account types filed by firms too small for this campaign
-            off = ch(f"/company/{num}/officers", {"items_per_page": 35})
-            directors = [o.get("name") for o in off.get("items", []) if not o.get("resigned_on") and o.get("officer_role") in ("director", "llp-designated-member", "llp-member")]
-            if len(directors) < c.get("min_directors", 2 if client else 0):
-                continue  # client audiences start at about 10 staff: one-director companies almost never fit
-            staff = employees(num) if not str(c.get("niche", "")).startswith("web_") else None
-            lo, hi = c.get("staff_range", (0, 10 ** 9))
-            if staff and not lo <= staff <= hi:
-                continue  # filed accounts show a size this campaign does not want (0 or blank proves nothing)
-            site, site_how = find_site(it.get("company_name", ""), num, (a.get("locality") or a.get("postal_town") or "").strip(), directors)
-            emails, pages_ok, mx = site_details(site, it.get("company_name", "")) if site else ([], 0, None)
-            kept.append({
-                "company": it.get("company_name"), "company_number": num, "legal_form": it.get("company_type"),
-                "incorporated": it.get("date_of_creation"), "sic_codes": it.get("sic_codes", []),
-                "registered_office": addr_text(a), "accounts_type": acc,
-                "employees": staff, "employees_source": f"https://find-and-update.company-information.service.gov.uk/company/{num}/filing-history" if staff else None,
-                "website": site, "website_how": site_how, "pages_ok": pages_ok,
-                "emails": emails, "mx_ok": mx,
-                "active_directors": directors[:6], "signals": signals(num, acc), **({"virtual_office": True} if virtual else {}), **({"web_searched": f"{TODAY} {SEARCH_MARK}"} if not site and tf_ready() else {}),
-                "status": "precheck_pass" if (site and emails and mx and not (site_how or "").endswith("check_owner")) else ("needs_email" if site else "needs_website"),
-            })
+            try:
+                firm = look_up(c, it, num, virtual, client)
+                in_a_row = 0
+            except Exception as e:  # one firm's error must not lose the others: it is looked at again next run
+                seen.pop(num, None)
+                errors, in_a_row, last = errors + 1, in_a_row + 1, e
+                if in_a_row >= 5:
+                    break
+                continue
+            if firm:
+                kept.append(firm)
     if str(c.get("niche", "")).startswith("web_"):
         for f in kept:
             if f.get("website"):
                 home = fetch(f["website"])
                 f["weak_signals"] = weak_signals(home, f["website"]) if home else ["site did not load"]
         add_pagespeed(kept)
+    if last is not None and not kept:
+        raise last
+    if errors:
+        print(f"{label(c)}: {errors} lookups failed ({type(last).__name__} {getattr(last, 'code', '')}), tried again next run")
     store.send_firms(name, kept)
     good = sum(1 for k in kept if k["status"] == "precheck_pass")
     print(f"{label(c)}: {checked} listed, {dropped} not a trade, {len(kept)} kept, {good} with website + usable email + MX")
@@ -876,13 +910,15 @@ def main():
             continue
         c["_deadline"] = time.time() + left * c.get("weight", 1) / sum(x.get("weight", 1) for x in todo[i:])
         _search_cap[0] = _search_used[0] + -(-(SEARCH_MAX - _search_used[0]) // (len(todo) - i))
-        before = set(seen)
+        before, place = set(seen), json.dumps(state.get(c["name"]))
         try:
             (run_osm if c.get("source") == "osm" else run_campaign)(c, state, seen)
         except Exception as e:  # one campaign failing must not stop the others
             failed += 1
             for k in set(seen) - before:  # not saved, so look at these firms again next time
                 seen.pop(k)
+            if place != "null":  # and go back to where this campaign was
+                state[c["name"]] = json.loads(place)
             print(f"{label(c)}: FAILED ({type(e).__name__} {getattr(e, 'code', '')})")
         store.save("state", "main", json.dumps(state))
         seen.store()
