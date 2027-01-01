@@ -176,10 +176,90 @@ def apply(store):
     print(f"rewritten lines: {len(jobs)} waiting, " + ", ".join(f"{v} {k}" for k, v in count.items()))
 
 
+STOP = set("that this with from have been their which about also more than into your they were will what when where over under after before through across including includes other some made make here there them then these those between while during being".split())
+MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
+AGES = re.compile(r"\b(this (week|month|year|spring|summer|autumn|winter|season|christmas|" + MONTHS + r")|next (week|month|year)|today|tomorrow|tonight|recent(ly)?|latest|upcoming|currently|now|festive|christmas|santa|panto|pantomime|new year'?s?|until|deadline|nominations|"
+                  r"is (running|hosting|staging|looking|seeking|recruiting|hiring|performing|touring|holding|advertising|opening|marking|celebrating|promoting|joining)|are (running|touring|hosting|blogging))\b|\b(in|on|from|since|by)( early| mid| late)?( \d{1,2})? (" + MONTHS + r")\b(?! (19|20)\d\d)", re.I)
+
+
+def words(s):
+    return {w[:5] for w in re.findall(r"[a-z]{4,}", plain(s)) if w not in STOP}
+
+
+def needs(line, firm):
+    """What one passage of the page must hold for the line to stand: its numbers, its names, most of its words."""
+    own = words(firm) | {w[:5] for w in re.findall(r"[a-z]+", plain(firm))}
+    rest = re.sub(r"^I saw\s+", "", line)
+    names = {plain(w).strip("'").removesuffix("'s")[:5] for w in re.findall(r"(?<![.\w])[A-Z][\w'’&-]+", rest)[0:]} - own - {"i", "the", "a", "its", "your"}
+    first = re.match(r"[A-Z][\w'’&-]+", rest)
+    if first and plain(first[0])[:5] in own:
+        names.discard(plain(first[0])[:5])
+    return set(re.findall(r"(?<![A-Za-z\d])\d+", line.replace(",", ""))), names, words(rest) - own
+
+
+def backing(line, firm, text, span=1):
+    """Best passage for a line, as (share of it that is there, passage). 1.0 only when every number and name is in it."""
+    nums, names, want = needs(line, firm)
+    blocks = [b for b in (re.sub(r"\s+", " ", x).strip() for x in text.split("\n")) if b]
+    best = (0.0, "")
+    for i in range(len(blocks)):
+        b = " ".join(blocks[i:i + span])
+        if len(b) < 15:
+            continue
+        p, have = plain(b), {w[:5] for w in re.findall(r"[a-z]{2,}", plain(b))}
+        n = set(re.findall(r"\d+", p.replace(",", "")))
+        total = 2 * len(nums) + 2 * len(names) + len(want - names)
+        got = 2 * len(nums & n) + 2 * len([x for x in names if x in have or x in p]) + len((want - names) & have)
+        share = got / total if total else 0
+        if nums - n or any(x not in have and x not in p for x in names):
+            share = min(share, 0.89)
+        if share > best[0]:
+            best = (round(share, 2), b[:600])
+    return best
+
+
+def audit(store, table):
+    """Evidence for every line in a client's approved list, kept in the private table for a person to judge."""
+    have = {r["firm_key"] for r in store.rows(store.POOL, ("campaign", "eq", "line_audit")) if r["status"] == "read"}
+    jobs = [c for c in store.rows(table, ("client_check", "eq", "approved")) if not c.get("stage") and f"audit-{c['id']}" not in have]
+    count = {"read": 0, "not_read": 0}
+
+    async def work(ctx, c):
+        f = await look(ctx, c["bespoke_source"])
+        ok, out = readable(f), {"first": f.get("error") or f"{f.get('status')}, {len(f.get('vis', ''))} characters"}
+        if ok:
+            out["one"], out["three"] = backing(c["bespoke_line"], c["company"], f["vis"]), backing(c["bespoke_line"], c["company"], f["vis"], 3)
+        if not ok or out["one"][0] < 0.75 or AGES.search(c["bespoke_line"]):
+            home = c.get("website") or ""
+            h = await look(ctx, home if home.startswith("http") else "https://" + home)
+            if readable(h):
+                pages = [h]
+                about = [x["u"].split("#")[0] for x in h["links"] if x["v"] and same_site(x["u"], h["url"]) and ABOUT.search(urllib.parse.urlparse(x["u"]).path)]
+                for u in list(dict.fromkeys(about))[:2]:
+                    a = await look(ctx, u)
+                    if readable(a):
+                        pages.append(a)
+                out["facts"] = [{"url": p["url"], "facts": [s for s in facts_of(p["vis"])][:6]} for p in pages]
+        count["read" if ok else "not_read"] += 1
+        store.insert(store.POOL, [{"campaign": "line_audit", "run_on": time.strftime("%Y-%m-%d", time.gmtime()), "firm_key": f"audit-{c['id']}", "company": c["company"],
+                                   "status": "read" if ok else "not_read", "data": json.dumps(out), "imported_at": store.now()}])
+    asyncio.run(each(jobs, work))
+    print("lines looked at: " + ", ".join(f"{v} {k}" for k, v in count.items()))
+
+
+def client_tables(store):
+    """Tables of the clients that are live, from the private settings."""
+    got = max(store.rows("5MdXfvZBPe8RPc7J", ("key", "eq", "client_senders")), key=lambda r: r["id"])
+    return [c["table"] for c in json.loads(got["value"]) if c.get("mode") == "live"]
+
+
 def main():
     import store
     if not store.ready():
         return 1
+    if store.run_input("audit") == "yes":
+        audit(store, client_tables(store)[0])
+        return 0
     if store.run_input("collect") == "yes":
         collect(store)
     apply(store)
