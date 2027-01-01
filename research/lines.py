@@ -57,6 +57,8 @@ def sound(d):
 
 
 def same_site(a, b):
+    if not (isinstance(a, str) and isinstance(b, str)):
+        return False
     h = [urllib.parse.urlparse(x).netloc.lower().removeprefix("www.") for x in (a, b)]
     return h[0] == h[1]
 
@@ -93,7 +95,7 @@ async def each(jobs, work):
 
 
 def readable(f):
-    return "error" not in f and f.get("status", 0) < 400 and len(f.get("vis", "")) > 80
+    return "error" not in f and f.get("status", 0) < 400 and len(f.get("vis", "")) > 80 and "captcha" not in f.get("url", "")
 
 
 def waiting(store):
@@ -107,7 +109,7 @@ def waiting(store):
 
 def collect(store):
     firms, _ = waiting(store)
-    have = {r["firm_key"] for r in store.rows(store.POOL, ("campaign", "eq", CAMPAIGN))}
+    have = {r["firm_key"] for r in store.rows(store.POOL, ("campaign", "eq", CAMPAIGN)) if r["status"] == "read"}
     jobs = [c for e, c in firms.items() if f"line-{c['id']}" not in have]
     count = {"read": 0, "not_read": 0}
 
@@ -144,7 +146,7 @@ def collect(store):
         ok = any(o["facts"] for o in out)
         count["read" if ok else "not_read"] += 1
         store.insert(store.POOL, [{"campaign": CAMPAIGN, "run_on": time.strftime("%Y-%m-%d", time.gmtime()), "firm_key": f"line-{c['id']}", "company": c["company"],
-                                   "status": "read" if ok else "not_read", "data": json.dumps({"email": c["email"], "niche": c["niche"], "pages": out}), "imported_at": store.now()}])
+                                   "status": "read" if ok else "not_read", "data": json.dumps({"email": c["email"], "niche": c["niche"], "pages": out, "first": got.get("error") or f"{got.get('status')}, {len(got.get('vis', ''))} characters"}), "imported_at": store.now()}])
     asyncio.run(each(jobs, work))
     print("firms opened: " + ", ".join(f"{v} {k}" for k, v in count.items()))
 
