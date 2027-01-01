@@ -8,6 +8,9 @@ on:
       collect:
         description: "yes = also read the pages of firms whose line was turned down"
         default: ""
+      edit:
+        description: "one-off"
+        default: ""
 permissions:
   contents: read
   actions: write
