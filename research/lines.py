@@ -187,7 +187,7 @@ def apply(store, book):
                 if s["id"] < row["id"]:
                     store.update(store.LOG, [("id", "eq", s["id"])], {"event": s["event"] + "_fixed"})
         count["not_used" if why else "used"] += 1
-        store.insert(store.LOG, [{"ts": store.now(), "event": "line_checked", "email": c["email"], "niche": row["niche"], "detail": f"line_fixed {row['id']} | {why or 'used'}"}])
+        store.insert(store.LOG, [{"ts": store.now(), "event": "line_checked", "email": row["email"], "niche": row["niche"], "detail": f"line_fixed {row['id']} | {why or 'used'}"}])
     if jobs:
         asyncio.run(each(jobs, work))
     used = {int(m[1]) for r in store.rows(store.LOG, ("event", "eq", "line_checked")) if (m := re.match(r"line_fixed (\d+) \| used", r["detail"] or ""))}
@@ -365,12 +365,31 @@ def gate(store, book, limit=260):
     print(f"approved client firms: {marks['yes']} can be emailed, {marks['held']} held until the line is right")
 
 
+def config_edits(store):
+    done = {r["detail"] for r in store.rows(store.LOG, ("event", "eq", "config_edit_done"))}
+    for r in sorted(store.rows(store.LOG, ("event", "eq", "config_edit")), key=lambda r: r["id"]):
+        if str(r["id"]) in done:
+            continue
+        d = json.loads(r["detail"])
+        value = max(store.rows("5MdXfvZBPe8RPc7J", ("key", "eq", d["key"])), key=lambda x: x["id"])["value"]
+        for find, put in d["edits"]:
+            if value.count(find) != 1:
+                raise SystemExit("a settings edit did not match exactly once")
+            value = value.replace(find, put)
+        if value.startswith("["):
+            json.loads(value)
+        store.insert("5MdXfvZBPe8RPc7J", [{"key": d["key"], "value": value, "note": d["note"]}])
+        store.insert(store.LOG, [{"ts": store.now(), "event": "config_edit_done", "email": "", "niche": "ops", "detail": str(r["id"])}])
+        print("settings edit saved")
+
+
 def main():
     import store
     if not store.ready():
         return 1
     if store.run_input("collect") == "yes":
         collect(store)
+    config_edits(store)  # one-off
     book = Book(store)
     reviewed(store, book)
     apply(store, book)
