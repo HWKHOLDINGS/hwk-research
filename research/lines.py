@@ -84,9 +84,10 @@ async def each(jobs, work):
 
         async def go():
             while not q.empty():
+                job = q.get_nowait()  # taken before anything is waited for: with few jobs another worker could empty the queue meanwhile
                 ctx = await browser.new_context(locale="en-GB")
                 try:
-                    await asyncio.wait_for(work(ctx, q.get_nowait()), 240)
+                    await asyncio.wait_for(work(ctx, job), 240)
                 except asyncio.TimeoutError:
                     print("one page took too long")
                 finally:
