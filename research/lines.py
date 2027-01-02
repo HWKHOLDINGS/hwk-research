@@ -99,10 +99,15 @@ def readable(f):
     return "error" not in f and f.get("status", 0) < 400 and len(f.get("vis", "")) > 80 and "captcha" not in f.get("url", "")
 
 
+def ours_only(store, event):
+    """Log rows of our own niches, asked for by name: rows about a client's firms never leave the private tables."""
+    return [r for n in HWK for r in store.rows(store.LOG, ("event", "eq", event), ("niche", "eq", n))]
+
+
 def waiting(store):
     """Contacts never written to whose line was turned down: {email: contact}, and the log rows that hold them back."""
     held = {}
-    for r in store.rows(store.LOG, ("event", "eq", "draft_skipped")):
+    for r in ours_only(store, "draft_skipped"):
         held.setdefault((r.get("email") or "").lower(), []).append(r)
     firms = {(c.get("email") or "").lower(): c for c in store.rows(store.CONTACTS, ("status", "eq", "needs_review")) if (c.get("email") or "").lower() in held}
     return firms, held
@@ -153,29 +158,22 @@ def collect(store):
 
 
 def apply(store, book):
-    """Rewritten lines: from the research task (line_fixed), and corrections Chris has said yes to."""
-    lock, log = clients(store), store.rows(store.LOG, ("event", "eq", "line_fixed"))
-    done = {int(m[1]) for r in store.rows(store.LOG, ("event", "eq", "line_checked")) if (m := re.match(r"line_fixed (\d+) ", r["detail"] or ""))}
+    """Rewritten lines from the research task (line_fixed). Our own niches only."""
+    log = ours_only(store, "line_fixed")
+    checked = ours_only(store, "line_checked")
+    done = {int(m[1]) for r in checked if (m := re.match(r"line_fixed (\d+) ", r["detail"] or ""))}
     held = {}
-    for r in store.rows(store.LOG, ("event", "eq", "draft_skipped")) + store.rows(store.LOG, ("event", "eq", "line_rewrite")):
+    for r in ours_only(store, "draft_skipped") + ours_only(store, "line_rewrite"):
         held.setdefault((r.get("email") or "").lower(), []).append(r)
     ours = {(c.get("email") or "").lower(): c for st in ("needs_review", "parked_niche") for c in store.rows(store.CONTACTS, ("status", "eq", st)) if not c.get("stage")}
-    theirs = {(n, (c.get("email") or "").lower()): c for n, t in lock.items() for c in store.rows(t) if unsent(c)}
-    said = {r["niche"] for r in store.rows(store.LOG, ("event", "eq", "line_proposals_yes"))}
     jobs = []
-    for e, (r, d) in fixes([r for r in log if not str(r.get("niche")).startswith("client_")]).items():
+    for e, (r, d) in fixes(log).items():
         if r["id"] not in done and e in ours and (e in held or d.get("line") == ours[e].get("bespoke_line")):
             jobs.append(("hwk", ours[e], r, d))
-    for n in lock:
-        for e, (r, d) in fixes([r for r in log if r.get("niche") == n]).items():
-            # a different line for a firm already on a client's list waits for Chris's yes; proof of the line it has does not
-            if r["id"] not in done and (n, e) in theirs and (n in said or d.get("line") == theirs[n, e].get("bespoke_line")):
-                jobs.append((n, theirs[n, e], r, d))
     count = {"used": 0, "not_used": 0}
 
     def use(niche, c, d):
-        table = store.CONTACTS if niche == "hwk" else lock[niche]
-        store.update(table, [("id", "eq", c["id"])], {"bespoke_line": d["line"], "bespoke_source": d["source"]})
+        store.update(store.CONTACTS, [("id", "eq", c["id"])], {"bespoke_line": d["line"], "bespoke_source": d["source"]})
         book.put(niche, c, "ok", d["line"])
 
     async def work(ctx, job):
@@ -190,17 +188,11 @@ def apply(store, book):
         store.insert(store.LOG, [{"ts": store.now(), "event": "line_checked", "email": row["email"], "niche": row["niche"], "detail": f"line_fixed {row['id']} | {why or 'used'}"}])
     if jobs:
         asyncio.run(each(jobs, work))
-    used = {int(m[1]) for r in store.rows(store.LOG, ("event", "eq", "line_checked")) if (m := re.match(r"line_fixed (\d+) \| used", r["detail"] or ""))}
-    for e, (r, d) in fixes([r for r in log if r["id"] in used and not str(r.get("niche")).startswith("client_")]).items():
+    used = {int(m[1]) for r in ours_only(store, "line_checked") if (m := re.match(r"line_fixed (\d+) \| used", r["detail"] or ""))}
+    for e, (r, d) in fixes([r for r in log if r["id"] in used]).items():
         if e in ours and ours[e].get("bespoke_line") == d["line"] and not book.get("hwk", ours[e]):
             book.put("hwk", ours[e], "ok")
-    agreed = 0
-    for niche, i, line, source in proposals(store):
-        c = next((c for (n, _), c in theirs.items() if n == niche and c["id"] == i), None)
-        if c and c["bespoke_line"] != line:
-            use(niche, c, {"line": line, "source": source})
-            agreed += 1
-    print(f"rewritten lines: {len(jobs)} waiting, " + ", ".join(f"{v} {k}" for k, v in count.items()) + f"; corrections agreed and used: {agreed}")
+    print(f"rewritten lines: {len(jobs)} waiting, " + ", ".join(f"{v} {k}" for k, v in count.items()))
 
 
 STOP = set("that this with from have been their which about also more than into your they were will what when where over under after before through across including includes other some made make here there them then these those between while during being".split())
@@ -251,12 +243,6 @@ def proven(line, firm, text):
     return share >= 0.9 and len(passage) <= 400 and not (" will " in passage and " will " not in line)
 
 
-def clients(store):
-    """Live clients whose sender waits for a proven line (private settings): {niche: table}."""
-    got = max(store.rows("5MdXfvZBPe8RPc7J", ("key", "eq", "client_senders")), key=lambda r: r["id"])
-    return {"client_" + c["slug"]: c["table"] for c in json.loads(got["value"]) if c.get("approve_field") == "send_ok"}
-
-
 def unsent(c):
     return not c.get("stage") and str(c.get("status") or "").lower() not in ("struck", "rejected", "replied", "bounced", "opted_out", "declined", "done", "contacted")
 
@@ -265,7 +251,7 @@ class Book:
     """What is known about each line, in the private table. A verdict counts only for the exact words it was given for."""
     def __init__(self, store):
         self.store, self.rows, self.unsaved = store, {}, []
-        for r in sorted(store.rows(store.POOL, ("campaign", "eq", "line_gate")), key=lambda r: r["id"]):
+        for r in sorted(store.rows(store.POOL, ("campaign", "eq", "line_gate"), ("firm_key", "like", "hwk:%")), key=lambda r: r["id"]):
             self.rows[r["firm_key"]] = (r["status"], r["data"])
 
     def get(self, niche, c):
@@ -293,68 +279,23 @@ class Book:
         self.store.insert(self.store.POOL, rows)
 
 
-def reviewed(store, book):
-    """Lines a person or Claude has compared with the page one by one: a private row lists their ids, once."""
-    for r in store.rows(store.LOG, ("event", "eq", "line_reviewed")):
-        d = json.loads(r["detail"])
-        table = clients(store).get(r["niche"])
-        for c in store.rows(table) if table and not d.get("done") else []:
-            if c["id"] in d.get("no", []):
-                book.put(r["niche"], c, "fail")
-            if c["id"] in d["ids"] and not book.get(r["niche"], c):
-                book.put(r["niche"], c, "ok")
-        if table and not d.get("done"):
-            store.update(store.LOG, [("id", "eq", r["id"])], {"detail": json.dumps(dict(d, done=True))})
-
-
-def proposals(store):
-    """Corrections waiting for Chris: checked against the page now, used only after a private "line_proposals_yes" row."""
-    yes = store.rows(store.LOG, ("event", "eq", "line_proposals_yes"))
-    said = {r["niche"] for r in yes}
-    left_out = {i for r in yes for i in json.loads(r["detail"] or "{}").get("except", [])}
-    checked = {r["firm_key"]: r["status"] for r in store.rows(store.POOL, ("campaign", "eq", "line_proposed"))}
-    todo, ready, pages = [], [], {n: {c["id"]: c.get("bespoke_source") for c in store.rows(t)} for n, t in clients(store).items()}
-    for r in store.rows(store.LOG, ("event", "eq", "line_proposed")):
-        for i, line, quote, source in json.loads(r["detail"]):
-            key, source = f"{r['niche']}:{i}", source or pages.get(r["niche"], {}).get(i) or ""
-            if key not in checked:
-                todo.append((key, {"line": line, "quote": quote, "source": source}))
-            elif r["niche"] in said and i not in left_out and checked[key] == "ok":
-                ready.append((r["niche"], i, line, source))
-    count = {"ok": 0, "no": 0}
-
-    async def work(ctx, job):
-        key, d = job
-        why = sound(d) or await on_page(ctx, d)
-        count["no" if why else "ok"] += 1
-        store.insert(store.POOL, [{"campaign": "line_proposed", "run_on": time.strftime("%Y-%m-%d", time.gmtime()), "firm_key": key, "company": "", "status": "no" if why else "ok", "data": why, "imported_at": store.now()}])
-    if todo:
-        asyncio.run(each(todo, work))
-        print(f"corrections checked: {count['ok']} on the page, {count['no']} not")
-    return ready
-
-
 async def on_page(ctx, d):
     f = await look(ctx, d["source"])
     return "the page could not be read" if not readable(f) else "" if plain(d["quote"]) in plain(f["vis"].replace("\n", " ")) else "the words are not on the page"
 
 
 def gate(store, book, limit=260):
-    """Every line not yet used in an email is compared with its page. HWK: a line that fails is kept from the daily drafts
-    and sent for rewriting. Clients: the sender needs send_ok, which only a proven line gets."""
-    lock = clients(store)
-    offered = {f"{r['niche']}:{p[0]}": p[1] for r in store.rows(store.LOG, ("event", "eq", "line_proposed")) for p in json.loads(r["detail"])}
+    """Every line of ours not yet used in an email is compared with its page. A line that fails is kept from the daily drafts
+    and sent for rewriting. Client firms: paused 2 Jan 2027, this job no longer opens a client's table or changes its marks."""
     written = {(r.get("email") or "").lower() for r in store.rows(store.EMAILS, ("stage", "eq", 1))}
     todo = []
-    for niche, table in lock.items():
-        todo += [(0 if c.get("client_check") == "approved" else 2, niche, c) for c in store.rows(table) if unsent(c)]
     for status in ("needs_review", "parked_niche"):
         todo += [(1 if status == "needs_review" else 3, "hwk", c) for c in store.rows(store.CONTACTS, ("status", "eq", status))
                  if c.get("niche") in HWK and not c.get("stage") and (c.get("email") or "").lower() not in written]
     looked = sorted(todo, key=lambda x: x[0])
     todo = [x for x in looked if not book.get(x[1], x[2])]
     count = {}
-    for r in store.rows(store.LOG, ("event", "eq", "draft_skipped")):
+    for r in ours_only(store, "draft_skipped"):
         c = next((c for _, n, c in looked if n == "hwk" and (c.get("email") or "").lower() == (r["email"] or "").lower()), None)
         if c and (r["detail"] or "").endswith("| line goes out of date") and not AGES.search(c.get("bespoke_line") or ""):
             store.update(store.LOG, [("id", "eq", r["id"])], {"event": "draft_skipped_fixed"})
@@ -375,11 +316,11 @@ def gate(store, book, limit=260):
         asyncio.run(each(todo[:limit], work))
     book.save()
     # every line that failed is on the list for rewriting once, even after an interrupted run
-    known = {(r.get("email") or "").lower() for e in ("draft_skipped", "line_rewrite") for r in store.rows(store.LOG, ("event", "eq", e))}
+    known = {(r.get("email") or "").lower() for e in ("draft_skipped", "line_rewrite") for r in ours_only(store, e)}
     stopped = []
     for _, niche, c in looked:
         got, key = book.get(niche, c), (c.get("email") or "").lower()
-        if got in ("", "ok") or niche == "hwk" and got == "unread" or key in known or f"{niche}:{c['id']}" in offered:
+        if got in ("", "ok") or niche == "hwk" and got == "unread" or key in known:
             continue
         # HWK's daily drafts compare each line with its page themselves, so there only a dated line is stopped outright
         stopped.append({"ts": store.now(), "event": "draft_skipped" if niche == "hwk" and got == "ages" else "line_rewrite", "email": c["email"], "niche": c["niche"] if niche == "hwk" else niche,
@@ -387,18 +328,7 @@ def gate(store, book, limit=260):
     for i in range(0, len(stopped), 50):
         store.insert(store.LOG, stopped[i:i + 50])
     print(f"lines compared: {min(len(todo), limit)} of {len(todo)}; " + ", ".join(f"{v} {k}" for k, v in count.items()))
-    marks = {"yes": 0, "held": 0}
-    for niche, table in lock.items():
-        for c in store.rows(table):
-            if not unsent(c):
-                continue
-            better = offered.get(f"{niche}:{c['id']}", "")  # a correction is waiting: the old line never goes out
-            good = c.get("client_check") == "approved" and book.get(niche, c) == "ok" and better in ("", c.get("bespoke_line"))
-            if (c.get("send_ok") or "") != ("yes" if good else ""):
-                store.update(table, [("id", "eq", c["id"])], {"send_ok": "yes" if good else ""})
-            if c.get("client_check") == "approved":
-                marks["yes" if good else "held"] += 1
-    print(f"approved client firms: {marks['yes']} can be emailed, {marks['held']} held until the line is right")
+    print("client firms: not looked at")
 
 
 def main():
@@ -408,8 +338,6 @@ def main():
     if store.run_input("collect") == "yes":
         collect(store)
     book = Book(store)
-    reviewed(store, book)
-    book.save()
     apply(store, book)
     book.save()
     gate(store, book)

@@ -78,7 +78,7 @@ def main(limit=120, minutes=40):
         return 1
     cfg = store.load("charities") or {}
     reserve(cfg)
-    if cfg.get("off") or store.target_reached(cfg.get("stop_at")):
+    if cfg.get("off"):
         print("charities: search is off")
         return 0
     seen = store.Seen()

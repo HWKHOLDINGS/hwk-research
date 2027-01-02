@@ -932,8 +932,8 @@ def main():
     only = own or store.run_input("campaign")
     run_end = time.time() + 60 * float(store.run_input("minutes") or (38 if own else 85))
     todo = [c for c in byname.values() if c.get("active") and (c["name"] == only if only else not c.get("own_job"))]
-    if store.target_reached(extra.get("client_stop")):
-        todo = [c for c in todo if not str(c.get("niche", "")).startswith("client_")]
+    # A client's firms and contact details are never searched for, read or saved from here, whatever the settings say.
+    todo = [c for c in todo if not str(c.get("niche", "")).startswith("client_")]
     # Campaigns with "rotate": "<group>" take turns: each run takes the next k of the group.
     if not only:
         groups = {}
@@ -963,11 +963,10 @@ def main():
     except Exception as e:
         print(f"directory check failed ({type(e).__name__} {getattr(e, 'code', '')})")
     try:
-        stop = (extra.get("client_stop") or {}).get("table")
         again = [c["name"] for c in todo if c.get("source") != "osm"]
         if "hwk_fire_names" in again and "hwk_fire_security" not in again:
             again.append("hwk_fire_security")  # same niche, found by industry code
-        retry_pool(again, [store.CONTACTS, store.REJECTS] + ([stop] if stop else []), minutes=8 if own else 30)
+        retry_pool(again, [store.CONTACTS, store.REJECTS], minutes=8 if own else 30)
     except Exception as e:
         print(f"no-website backlog failed ({type(e).__name__} {getattr(e, 'code', '')})")
     failed = 0

@@ -85,8 +85,25 @@ def flt(*conds):
     return {"type": "and", "filters": [{"columnName": c, "condition": op, "value": v} for c, op, v in conds]}
 
 
+_hide = {}
+
+
+def not_for_here(table):
+    """Conditions that keep clients' rows in n8n: n8n sends whole rows, names and emails included, so they are left out of the
+    question itself. Who the clients are is a private setting; without it nothing is read."""
+    if table == STATE:
+        return []
+    if not _hide:
+        who = json.loads(sorted(rows(STATE, ("name", "eq", "clients")), key=lambda r: r["id"])[-1]["value"])
+        _hide.update({LOG: [("niche", "neq", n) for n in who["niches"]], REQS: [("niche", "neq", n) for n in who["niches"]],
+                      REJECTS: [("campaign", "neq", n) for n in who["niches"]], POOL: [("campaign", "neq", n) for n in who["pools"]],
+                      CONTACTS: [("status", "neq", "moved_to_client")]})
+    return _hide.get(table, [])
+
+
 def rows(table, *conds):
     out, cursor = [], None
+    conds = [*conds, *not_for_here(table)]
     while True:
         q = {"limit": 250}
         if conds:
@@ -132,15 +149,6 @@ def load(name):
     """Newest value saved under a name, as JSON (None when there is none)."""
     got = sorted(rows(STATE, ("name", "eq", name)), key=lambda r: r["id"])
     return json.loads(got[-1]["value"]) if got else None
-
-
-def target_reached(stop):
-    """True when a target list is full: {"table": id, "count": n}. Struck and rejected rows do not count."""
-    if not stop:
-        return False
-    live = sum(r.get("status") not in ("struck", "rejected") for r in rows(stop["table"]))
-    print(f"target list: {live} of {stop['count']}")
-    return live >= stop["count"]
 
 
 def pool_keys(r):
