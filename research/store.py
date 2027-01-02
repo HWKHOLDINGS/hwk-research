@@ -19,7 +19,8 @@ KEY = os.environ.get("N8N_API_KEY", "").strip()
 POOL, REQS, STATE = "NiJbAB42sQANhkAi", "QmjR2NMwIAyIU80i", "nzTDXGDzMXdZxN7i"
 LOG, CONTACTS, REJECTS = "6qQUWYLZAp8gIDVP", "LzWdUu8snBaNN86j", "ZN2PII7dI0FCF39y"
 EMAILS = "VdOAoQDMfXYj5tW5"
-CLIENT_LINES = "RcFXVpLMfGIfVbBK"  # the only client table read from here: firm, opening line, page. No contact name, role or email is ever in it
+CLIENT_LINES = "RcFXVpLMfGIfVbBK"  # client table: firm, opening line, page. No contact name, role or email is ever in it
+CLIENT_FIRMS = "fl0vpEkggQJMi7sv"  # read only, for the firm's website: also holds no contact name, role or email
 
 
 def _quiet(kind, err, tb, *_):

@@ -362,12 +362,92 @@ def client_lines(store, limit=260):
     print(f"client lines: {len(lines)} on the list, {min(len(todo), limit)} of {len(todo)} compared; " + ", ".join(f"{v} {k}" for k, v in count.items()))
 
 
+FIRST = re.compile(r"\b(" + "|".join("""Adam Adrian Alan Albert Alex Alexander Alexandra Alice Alison Amanda Amy Andrea Andrew Andy Angela Ann Anna Anne Annie Anthony Arthur Barbara Barry Ben Benjamin Bernard Beth Bill Bob Brian Bruce Carl Carol Caroline Catherine Charles Charlotte Chloe Chris Christina Christine Christopher Claire Clare Clive Colin Craig Dan Daniel Darren Dave David Dean Deborah Denise Derek Diana Diane Dominic Donald Donna Dorothy Duncan Edward Eileen Elaine Eleanor Elizabeth Ellen Emily Emma Eric Fiona Frances Francis Frank Fred Gareth Gary Gavin Geoff Geoffrey George Georgina Gerald Gillian Glenn Gordon Graham Greg Guy Hannah Harriet Harry Heather Helen Henry Howard Hugh Ian Isabel Jack Jackie Jacob Jacqueline James Jamie Jan Jane Janet Jason Jean Jeff Jennifer Jenny Jeremy Jessica Jill Jim Joan Joanna Joanne Joe John Jon Jonathan Joseph Joshua Judith Julia Julian Julie Karen Kate Katherine Katie Keith Kelly Ken Kenneth Kerry Kevin Kim Laura Lauren Lee Leo Leon Lewis Liam Linda Lisa Liz Louise Lucy Luke Lynn Malcolm Marcus Margaret Maria Marie Martin Mary Matt Matthew Maureen Max Megan Melanie Michael Michelle Mike Mohammed Muhammad Nancy Naomi Natalie Nathan Neil Nicholas Nick Nicola Nicole Nigel Oliver Olivia Pamela Patricia Patrick Paul Paula Pauline Peter Phil Philip Phillip Rachel Ralph Ray Raymond Rebecca Richard Rob Robert Robin Roger Ronald Rosemary Ross Roy Russell Ruth Sally Sam Samantha Samuel Sandra Sara Sarah Scott Sean Sebastian Sharon Sheila Simon Sonia Sophie Stephanie Stephen Steve Steven Stewart Stuart Susan Suzanne Sylvia Teresa Terry Thomas Tim Timothy Tina Toby Tom Tony Tracey Tracy Trevor Valerie Vanessa Victor Vincent Virginia Walter Wayne Wendy William Yvonne Zoe Ahmed Ali Amir Anil Fatima Hassan Hussain Ibrahim Imran Khalid Omar Priya Raj Sanjay Sunil""".split()) + r")\b")
+PERSON = re.compile(r"\b(mr|mrs|ms|miss|dr|prof|professor|sir|dame|lord|lady|baroness|rev|reverend|rabbi|imam|chair|chairman|chief executive|ceo|trustee|director|founder|patron|president|manager|head of)\b|\S@\S|\(?\b0\d[\d\s()]{8,}", re.I)
+DOES = re.compile(r"\b(is an?|are an?|is the|are the|provides?|offers?|supports?|helps?|works? (with|to|for|across)|runs?|promotes?|represents?|advis\w+|delivers?|publish\w*|aims? to|exists? to)\b", re.I)
+REFUSED = re.compile(r"just a moment|attention required|access (is )?denied|verify(ing)? (that )?you are (a )?human|are you a robot|security check|pardon our interruption|request (was )?blocked|forbidden", re.I)
+
+
+def opened(f):
+    """What happened when a page was opened: "ok", "refused" (the site turns automated visitors away: it is left alone) or the fault."""
+    if "error" in f:
+        return f["error"]
+    if f.get("status") in (401, 403, 405, 406, 429) or "captcha" in f.get("url", "") or REFUSED.search((f.get("title") or "") + " " + (f.get("vis") or "")[:300] if len(f.get("vis") or "") < 1500 else f.get("title") or ""):
+        return "refused"
+    return "ok" if readable(f) else f"status {f['status']}" if f.get("status", 0) >= 400 else "no text on the page"
+
+
+def lasting(text):
+    """Sentences fit for an opening line: what the firm is or does, nothing dated and no sentence that may name a person."""
+    seen, out = set(), []
+    for s in re.split(r"\n|(?<=[.!?])\s+", text):
+        s = re.sub(r"\s+", " ", s).strip()
+        if 35 <= len(s) <= 260 and plain(s) not in seen and (DOES.search(s) or FACT.search(s)) and not (NOISE.search(s) or AGES.search(s) or PERSON.search(s) or FIRST.search(s)):
+            seen.add(plain(s))
+            out.append((len(FACT.findall(s)) + 2 * len(DOES.findall(s)), len(out), s))
+    return [s for _, _, s in sorted(out, key=lambda x: (-x[0], x[1]))]
+
+
+def open_pages(store, limit=150, again=14):
+    """For a client firm without a proven line: which pages of its own site this job can open, and what they say. Research writes
+    the new line from these, so it never rests on a page this job can't open. No names, roles or emails are kept."""
+    site = {(f["client"], f["row_id"]): f.get("website") or "" for f in store.rows(store.CLIENT_FIRMS, ("stage", "eq", 0))}
+    old, todo = time.strftime("%Y-%m-%d", time.gmtime(time.time() - again * 86400)), []
+    for t in store.rows(store.CLIENT_LINES, ("sent", "eq", "no")):
+        if t.get("result") == "ok" or t.get("new_line") or not (t.get("line") or t.get("result") == "person") or not site.get((t["client"], t["row_id"])):
+            continue
+        try:
+            if json.loads(t.get("other_pages") or "{}").get("on", "") > old:
+                continue
+        except ValueError:
+            pass
+        todo.append(t)
+    todo.sort(key=lambda t: (t.get("approved") != "yes", t.get("result") != "unread"))
+    count = {}
+
+    async def work(ctx, t):
+        home = site[(t["client"], t["row_id"])]
+        home = home if home.startswith("http") else "https://" + home
+        host = urllib.parse.urlparse(home).netloc
+        f, pages = await look(ctx, home), []
+        if opened(f) not in ("ok", "refused"):
+            other = home.replace("://" + host, "://" + (host[4:] if host.startswith("www.") else "www." + host), 1)
+            f = await look(ctx, other)
+        home_says = opened(f)
+        if home_says == "ok":
+            pages.append(f)
+            links = [x["u"].split("#")[0] for x in f["links"] if x["v"] and same_site(x["u"], f["url"]) and ABOUT.search(urllib.parse.urlparse(x["u"]).path)
+                     and not re.search(r"team|people|staff|trustee|board", x["u"], re.I)]
+            for u in list(dict.fromkeys(links))[:2]:
+                if u.rstrip("/") != f["url"].rstrip("/"):
+                    g = await look(ctx, u)
+                    if opened(g) == "ok":
+                        pages.append(g)
+        known, out = set(), []
+        for g in pages:
+            keep, n = [], 0
+            for s in lasting(g["vis"]):
+                if plain(s) not in known and n + len(s) <= 900:
+                    keep.append(s)
+                    n += len(s)
+            known |= {plain(s) for s in keep}
+            if keep:
+                out.append({"url": g["url"], "says": keep})
+        key = home_says if home_says in ("refused", "no text on the page") else "ok" if out else "no facts" if home_says == "ok" else "not opened"
+        count[key] = count.get(key, 0) + 1
+        store.update(store.CLIENT_LINES, [("id", "eq", t["id"])], {"other_pages": json.dumps({"on": time.strftime("%Y-%m-%d", time.gmtime()), "home": home_says, "pages": out}, ensure_ascii=False)})
+    if todo:
+        asyncio.run(each(todo[:limit], work))
+    print(f"client firms without a proven line: {min(len(todo), limit)} of {len(todo)} sites opened; " + ", ".join(f"{v} {k}" for k, v in count.items()))
+
+
 def main():
     import store
     if not store.ready():
         return 1
     if store.run_input("collect") == "clients":  # by hand: the clients' list only
         client_lines(store)
+        open_pages(store)
         return 0
     if store.run_input("collect") == "yes":
         collect(store)
@@ -376,6 +456,7 @@ def main():
     book.save()
     gate(store, book)
     client_lines(store)
+    open_pages(store)
     return 0
 
 
