@@ -287,7 +287,7 @@ async def on_page(ctx, d):
 
 def gate(store, book, limit=260):
     """Every line of ours not yet used in an email is compared with its page. A line that fails is kept from the daily drafts
-    and sent for rewriting. Client firms: paused 2 Jan 2027, this job no longer opens a client's table or changes its marks."""
+    and sent for rewriting. A client's contact table is never opened here."""
     written = {(r.get("email") or "").lower() for r in store.rows(store.EMAILS, ("stage", "eq", 1))}
     todo = []
     for status in ("needs_review", "parked_niche"):
@@ -329,19 +329,53 @@ def gate(store, book, limit=260):
     for i in range(0, len(stopped), 50):
         store.insert(store.LOG, stopped[i:i + 50])
     print(f"lines compared: {min(len(todo), limit)} of {len(todo)}; " + ", ".join(f"{v} {k}" for k, v in count.items()))
-    print("client firms: not looked at")
+
+
+def client_lines(store, limit=260):
+    """Clients' opening lines, from the private table that holds no contact details. This job only writes what it found there;
+    a private n8n workflow decides what it means for a firm. An answer names the exact line it was given for."""
+    lines = [t for t in store.rows(store.CLIENT_LINES, ("sent", "eq", "no"))]
+    todo = [("new", t) for t in lines if t.get("new_line") and not t.get("new_result")]
+    todo += [("line", t) for t in lines if t.get("line") and t.get("result_key") != t.get("line_key")]
+    todo.sort(key=lambda x: (x[0] != "new", x[1].get("approved") != "yes"))
+    count = {}
+
+    async def work(ctx, job):
+        kind, t = job
+        if kind == "new":
+            d = {"line": t["new_line"], "quote": t["new_quote"], "source": t["new_source"]}
+            got = sound(d) or ("line goes out of date" if AGES.search(d["line"]) else "") or await on_page(ctx, d) or "ok"
+            store.update(store.CLIENT_LINES, [("id", "eq", t["id"]), ("new_id", "eq", t["new_id"])], {"new_result": got, "checked_at": store.now()})
+        else:
+            if not t["line"].startswith("I saw "):
+                got = "fail"
+            elif AGES.search(t["line"]):
+                got = "ages"
+            else:
+                f = await look(ctx, t.get("source") or "")
+                got = "unread" if not readable(f) else "ok" if proven(t["line"], t["company"], f["vis"]) else "fail"
+            store.update(store.CLIENT_LINES, [("id", "eq", t["id"]), ("line_key", "eq", t["line_key"])], {"result": got, "result_key": t["line_key"], "checked_at": store.now()})
+        key = ("rewritten: " if kind == "new" else "") + (got if kind == "line" or got == "ok" else "not used")
+        count[key] = count.get(key, 0) + 1
+    if todo:
+        asyncio.run(each(todo[:limit], work))
+    print(f"client lines: {len(lines)} on the list, {min(len(todo), limit)} of {len(todo)} compared; " + ", ".join(f"{v} {k}" for k, v in count.items()))
 
 
 def main():
     import store
     if not store.ready():
         return 1
+    if store.run_input("collect") == "clients":  # by hand: the clients' list only
+        client_lines(store)
+        return 0
     if store.run_input("collect") == "yes":
         collect(store)
     book = Book(store)
     apply(store, book)
     book.save()
     gate(store, book)
+    client_lines(store)
     return 0
 
 
